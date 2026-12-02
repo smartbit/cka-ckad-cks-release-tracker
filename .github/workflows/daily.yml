@@ -5,25 +5,45 @@ on:
     - cron: '0 7 * * *'  # daily 07:00 UTC
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
-  actions: write  # disable this workflow after 30 days of failure
-  # ARCHIVE_PAT secret provides administration:write for making repo private after 30 days of failure
+# Default-deny: every job states the permissions it needs.
+permissions: {}
+
+# One run at a time: a scheduled and a manual run would race on the push.
+# Queued, not cancelled, so a run never stops between push and issue handling.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   update:
-    runs-on: ubuntu-latest
+    name: Update tracker
+    # Pinned image instead of the floating ubuntu-latest.
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write  # push README.md, tracker.json, diff-cache.json
+      issues: write  # open, comment on and close tracker-failure issues
+      actions: write  # disable this workflow after 30 days of failure
+      # ARCHIVE_PAT secret provides administration:write for making repo private after 30 days of failure
     steps:
-      - uses: actions/checkout@v5
+      # Third-party code is pinned to an immutable commit SHA (tags can be
+      # repointed); Dependabot bumps the SHA and the version comment.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No token left in .git/config for later steps (tests, tracker,
+          # pip-installed packages) to read; "Commit changes" passes it
+          # explicitly to the push.
+          persist-credentials: false
 
       - name: Run tests
         # The README's "Tests" badge shows this workflow's status. A failing
         # test fails the run ("Handle failure" opens an issue) and skips the
         # tracker, so broken code never commits its output.
+        # Exact version, wheels only: no setup.py runs during the install.
         run: |
-          python3 -c 'import pytest' 2>/dev/null || python3 -m pip install --quiet pytest
+          python3 -c 'import pytest' 2>/dev/null || python3 -m pip install --quiet --only-binary :all: "pytest==$PYTEST_VERSION"
           python3 -m pytest -q
+        env:
+          PYTEST_VERSION: '9.2.0'
 
       - name: Run tracker
         id: run
@@ -38,6 +58,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PDF_NEEDED_MARKER: pdf-needed
+          PYMUPDF_VERSION: '2.2'
         run: |
           # `|| rc=$?` keeps the default `bash -e` shell from aborting the step
           # before the exit code is captured; steps below handle it.
@@ -45,7 +66,7 @@ jobs:
           python3 cka-ckad-cks-release-tracker.py > tables.md 2>errors.log || rc=$?
           if [ "$rc" -ne 2 ] && [ -f pdf-needed ]; then
             rm pdf-needed
-            if python3 -m pip install --quiet PyMuPDF; then
+            if python3 -m pip install --quiet --only-binary :all: "PyMuPDF==$PYMUPDF_VERSION"; then
               rc=0
               python3 cka-ckad-cks-release-tracker.py > tables.md 2>errors.log || rc=$?
             else
@@ -76,6 +97,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md tracker.json diff-cache.json
+          # The checkout keeps no credentials: the token is handed to this
+          # one push only, as the header actions/checkout would have set.
+          push() {
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:$GITHUB_REF_NAME"
+          }
           # Commit when the README or the SHA cache changed; a tracker.json
           # date bump alone is not worth a daily commit, except as keepalive:
           # GitHub disables scheduled workflows in a public repo after 60 days
@@ -83,14 +111,15 @@ jobs:
           age_days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
           if ! git diff --cached --quiet -- README.md diff-cache.json; then
             git commit -m "Update cert tracker $(date -I)"
-            git push
+            push
           elif [ "$age_days" -ge "$KEEPALIVE_DAYS" ] && ! git diff --cached --quiet; then
             git commit -m "Keepalive: update tracker.json $(date -I) (no commit for ${age_days} days)"
-            git push
+            push
           else
             echo "No changes to commit"
           fi
         env:
+          GH_TOKEN: ${{ github.token }}
           KEEPALIVE_DAYS: 45
 
       - name: Check diff-cache.json
@@ -122,12 +151,14 @@ jobs:
         # required for the latter: without a status-check function GitHub
         # implies `success()` and skips this step after a red step, which is
         # how failures went unreported from May to July 2026.
+        # Expressions reach the script only through env, never inline in
+        # `run:`, so no value can inject shell code.
         if: failure() || (steps.run.outputs.rc != '0' && steps.run.outputs.rc != '1')
         run: |
           # rc is empty when a step failed before/after the tracker ran
-          rc='${{ steps.run.outputs.rc }}'
-          rc="${rc:-none (a workflow step failed; see the run log)}"
+          rc="${RC:-none (a workflow step failed; see the run log)}"
           errors=$(cat errors.log 2>/dev/null || echo "no errors.log — a workflow step failed; see the run log")
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           # Check for existing open issue
           existing=$(gh issue list --label tracker-failure --state open --json number,createdAt --jq '.[0] // empty')
@@ -147,7 +178,7 @@ jobs:
           \`\`\`
 
           ### Next steps
-          - Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          - Check the [workflow run]($run_url)
           - See [RECOVERY.md](RECOVERY.md) for recovery procedures
 
           If this issue remains open for 30+ days, the repo will be made private and this workflow disabled.
@@ -158,7 +189,7 @@ jobs:
             created=$(echo "$existing" | jq -r '.createdAt')
 
             gh issue comment "$issue_num" \
-              --body "Still failing as of $(date -I). [Run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+              --body "Still failing as of $(date -I). [Run]($run_url)"
 
             # Make repo private if failure persists 30+ days
             created_epoch=$(date -d "$created" +%s)
@@ -167,7 +198,7 @@ jobs:
             if [ "$days" -ge 30 ]; then
               gh issue comment "$issue_num" \
                 --body "Failure persisted for ${days} days. Making repository private and disabling this workflow. See RECOVERY.md to restore."
-              GH_TOKEN="${{ secrets.ARCHIVE_PAT }}" \
+              GH_TOKEN="$ARCHIVE_PAT" \
                 gh repo edit --visibility private --accept-visibility-change-consequences
               # Actions keep running on a private repo: stop the daily run so
               # an abandoned repo no longer uses CI resources. Disabled only
@@ -182,3 +213,13 @@ jobs:
           exit 1
         env:
           GH_TOKEN: ${{ github.token }}
+          # TODO(security): fix before anyone else gets push access.
+          # ARCHIVE_PAT (administration:write) is a repository secret, so any
+          # workflow on any branch can read it (zizmor --persona=auditor:
+          # secrets-outside-env). Accepted while the owner is the only one with
+          # push access. Fix: move the secret into an `archive` environment
+          # restricted to main, used only by a separate `archive` job (needs:
+          # update) that runs when the failure lasted 30+ days; delete the
+          # repo-level secret.
+          ARCHIVE_PAT: ${{ secrets.ARCHIVE_PAT }}
+          RC: ${{ steps.run.outputs.rc }}

@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Bumps the SHA-pinned actions in .github/workflows/ (SHA + version comment).
+  # The cooldown skips releases younger than 7 days: most compromised
+  # releases are found and pulled within that window.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

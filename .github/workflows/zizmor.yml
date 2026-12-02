@@ -1,0 +1,35 @@
+name: Workflow security lint
+
+# zizmor audits the workflows for unpinned actions, excessive permissions,
+# persisted credentials and template injection.
+on:
+  push:
+    paths: ['.github/**']
+  pull_request:
+    paths: ['.github/**']
+  workflow_dispatch:
+
+permissions: {}
+
+# A newer push to the same ref supersedes a running lint.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read  # check out the workflows to audit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor
+        run: |
+          python3 -m pip install --quiet --only-binary :all: "zizmor==$ZIZMOR_VERSION"
+          zizmor --offline .github/workflows
+        env:
+          ZIZMOR_VERSION: '1.33.1'
