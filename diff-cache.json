@@ -336,8 +336,21 @@
       ]
     }
   },
-  "revisions": {
-    "1fa184a08f525048ba57578ea7a313649086c777:4d459532d84bf838ae70a6f449e01e9e5c4cfee6": "fixed minor typos: De~~velo~~ployment. Understand~~ing~~ requests, limits, and quotas. Understand Application -> Understand Application Security.",
-    "c8f984fc6212a34dc632973bcdd2f1c951187e63:ce9e7b1d44fc812d69138de5d12e0909488f8246": "Added *Istio* to: Implement Pod-to-Pod encryption (Cilium, Istio)"
-  }
+  "revisions": {},
+  "root_removed": [
+    "CKAD_Curriculum_v1.31.pdf",
+    "CKAD_Curriculum_v1.32.pdf",
+    "CKAD_Curriculum_v1.33.pdf",
+    "CKAD_Curriculum_v1.34.pdf",
+    "CKAD_Curriculum_v1.35.pdf",
+    "CKA_Curriculum_v1.31.pdf",
+    "CKA_Curriculum_v1.32.pdf",
+    "CKA_Curriculum_v1.33.pdf",
+    "CKA_Curriculum_v1.34.pdf",
+    "CKA_Curriculum_v1.35.pdf",
+    "CKS_Curriculum v1.31.pdf",
+    "CKS_Curriculum v1.32.pdf",
+    "CKS_Curriculum v1.33.pdf",
+    "CKS_Curriculum v1.34.pdf"
+  ]
 }

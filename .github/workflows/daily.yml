@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: write  # disable this workflow after 30 days of failure
   # ARCHIVE_PAT secret provides administration:write for making repo private after 30 days of failure
 
 jobs:
@@ -16,21 +17,41 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install PyMuPDF
-        run: pip install --quiet PyMuPDF
+      - name: Run tests
+        # The README's "Tests" badge shows this workflow's status. A failing
+        # test fails the run ("Handle failure" opens an issue) and skips the
+        # tracker, so broken code never commits its output.
+        run: |
+          python3 -c 'import pytest' 2>/dev/null || python3 -m pip install --quiet pytest
+          python3 -m pytest -q
 
       - name: Run tracker
         id: run
         # GH_TOKEN is used by the script directly for authenticated API
         # requests (5000 req/h) instead of the unauthenticated 60 req/h
         # shared limit; the gh CLI fallback picks it up as well.
+        # PyMuPDF (~20MB) is only needed for a PDF diff that is not in
+        # diff-cache.json yet, a few times a year: the tracker then creates
+        # $PDF_NEEDED_MARKER, and the run is repeated with PyMuPDF installed.
+        # If the install fails, the first run's output (PDF links instead of
+        # topic details) is kept and the diff is retried the next day.
         env:
           GH_TOKEN: ${{ github.token }}
+          PDF_NEEDED_MARKER: pdf-needed
         run: |
           # `|| rc=$?` keeps the default `bash -e` shell from aborting the step
           # before the exit code is captured; steps below handle it.
           rc=0
           python3 cka-ckad-cks-release-tracker.py > tables.md 2>errors.log || rc=$?
+          if [ "$rc" -ne 2 ] && [ -f pdf-needed ]; then
+            rm pdf-needed
+            if python3 -m pip install --quiet PyMuPDF; then
+              rc=0
+              python3 cka-ckad-cks-release-tracker.py > tables.md 2>errors.log || rc=$?
+            else
+              echo "::warning::PyMuPDF install failed; keeping output without PDF topic details"
+            fi
+          fi
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Update README
@@ -56,13 +77,33 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md tracker.json diff-cache.json
           # Commit when the README or the SHA cache changed; a tracker.json
-          # date bump alone is not worth a daily commit.
-          if git diff --cached --quiet -- README.md diff-cache.json; then
-            echo "No changes to commit"
-          else
+          # date bump alone is not worth a daily commit, except as keepalive:
+          # GitHub disables scheduled workflows in a public repo after 60 days
+          # without activity, and old rows no longer change daily.
+          age_days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          if ! git diff --cached --quiet -- README.md diff-cache.json; then
             git commit -m "Update cert tracker $(date -I)"
             git push
+          elif [ "$age_days" -ge "$KEEPALIVE_DAYS" ] && ! git diff --cached --quiet; then
+            git commit -m "Keepalive: update tracker.json $(date -I) (no commit for ${age_days} days)"
+            git push
+          else
+            echo "No changes to commit"
           fi
+        env:
+          KEEPALIVE_DAYS: 45
+
+      - name: Check diff-cache.json
+        # The tracker leaves an unreadable diff-cache.json (bad hand edit,
+        # merge markers) untouched and only reports a degraded run; until it
+        # is fixed, every run redoes all PDF diffs. Failing here lets
+        # "Handle failure" open an issue.
+        if: steps.run.outputs.rc == '0' || steps.run.outputs.rc == '1'
+        run: |
+          python3 -c 'import json, sys; sys.exit(not isinstance(json.load(open("diff-cache.json")), dict))' || {
+            echo "::error::diff-cache.json is unreadable; fix it (see errors.log)"
+            exit 1
+          }
 
       - name: Close issue on success
         if: steps.run.outputs.rc == '0'
@@ -109,7 +150,7 @@ jobs:
           - Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
           - See [RECOVERY.md](RECOVERY.md) for recovery procedures
 
-          If this issue remains open for 30+ days, the repo will be made private.
+          If this issue remains open for 30+ days, the repo will be made private and this workflow disabled.
           EOF
           )"
           else
@@ -125,9 +166,13 @@ jobs:
             days=$(( (now_epoch - created_epoch) / 86400 ))
             if [ "$days" -ge 30 ]; then
               gh issue comment "$issue_num" \
-                --body "Failure persisted for ${days} days. Making repository private. See RECOVERY.md to restore."
+                --body "Failure persisted for ${days} days. Making repository private and disabling this workflow. See RECOVERY.md to restore."
               GH_TOKEN="${{ secrets.ARCHIVE_PAT }}" \
                 gh repo edit --visibility private --accept-visibility-change-consequences
+              # Actions keep running on a private repo: stop the daily run so
+              # an abandoned repo no longer uses CI resources. Disabled only
+              # after going private succeeded, so a failed attempt is retried.
+              gh workflow disable daily.yml
             fi
           fi
 

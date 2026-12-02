@@ -135,6 +135,29 @@ class TestFetchJsonCache:
         mock_token.assert_not_called()
 
 
+def test_concurrent_calls_for_one_url_make_one_request():
+    """Pre-fetch threads asking for the same URL share one network request."""
+    import threading
+    import time
+    urls = []
+
+    def slow_urlopen(req, timeout=None):
+        urls.append(req.full_url)
+        time.sleep(0.05)
+        return _FakeResponse(b"[]")
+
+    with patch.object(tracker, "urlopen", side_effect=slow_urlopen), \
+         patch.object(tracker, "_get_github_token", return_value=None):
+        threads = [threading.Thread(target=tracker.fetch_json,
+                                    args=("https://api.github.com/same",))
+                   for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert urls == ["https://api.github.com/same"]
+
+
 # --- fetch_json: fallbacks and failure handling ---
 
 class TestFetchJsonFallbacks:

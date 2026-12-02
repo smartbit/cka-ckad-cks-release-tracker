@@ -251,6 +251,55 @@ class TestIntent2TopicChanges:
         assert footnotes[1].startswith("²")
         assert n == 2
 
+    def test_all_footnote_kinds_numbered_in_table_order(self):
+        """FAQ estimate, topic change and revision interleave by row (CKS case)."""
+        diffs = [("1.32", "1.33", "changed-no-detail", [])]
+        file_info = {"1.32": ("a", "old-versions/CKS_Curriculum v1.32.pdf"),
+                     "1.33": ("b", "old-versions/CKS_Curriculum v1.33.pdf")}
+        revision_info = {"1.32": _switch(date(2025, 2, 25), commit_count=2,
+                                         last_updated=date(2025, 4, 8))}
+        row_order = ["1.38", "1.37", "1.36", "1.35", "1.34", "1.33", "1.32"]
+        with patch.object(tracker, "_diff_revision", return_value="Added Istio"):
+            markers, footnotes, n = tracker.build_topic_footnotes(
+                "CKS", diffs, file_info, row_order, start=4,
+                revision_info=revision_info, estimated={"1.35"})
+        assert markers == {"1.35": "⁵", "1.33": "⁶", "1.32": "⁷"}
+        assert [f[0] for f in footnotes] == ["⁵", "⁶", "⁷"]
+        assert "v1.35 switch date estimated via" in footnotes[0]
+        assert footnotes[1].startswith("⁶ v1.32 → v1.33")
+        assert footnotes[2].startswith("⁷ v1.32 curriculum revised 2025-04-08")
+        assert n == 7
+
+    def test_revision_on_upper_row_numbered_before_lower_topic_change(self):
+        """A revision of a newer version comes before an older topic change."""
+        diffs = [("1.32", "1.33", "changed-no-detail", [])]
+        file_info = {"1.32": ("a", "x.pdf"), "1.33": ("b", "y.pdf")}
+        revision_info = {"1.35": _switch(date(2026, 2, 25), commit_count=2,
+                                         last_updated=date(2026, 5, 1))}
+        with patch.object(tracker, "_diff_revision", return_value=None):
+            markers, footnotes, _ = tracker.build_topic_footnotes(
+                "CKAD", diffs, file_info, ["1.35", "1.34", "1.33"],
+                revision_info=revision_info)
+        assert markers == {"1.35": "¹", "1.33": "²"}
+
+    def test_same_row_order_topic_revision_faq(self):
+        diffs = [("1.34", "1.35", "changed-no-detail", [])]
+        file_info = {"1.34": ("a", "x.pdf"), "1.35": ("b", "y.pdf")}
+        revision_info = {"1.35": _switch(date(2026, 2, 25), commit_count=2,
+                                         last_updated=date(2026, 5, 1))}
+        with patch.object(tracker, "_diff_revision", return_value="typo"):
+            markers, footnotes, _ = tracker.build_topic_footnotes(
+                "CKS", diffs, file_info, ["1.35"], revision_info=revision_info,
+                estimated={"1.35"})
+        assert markers == {"1.35": "¹²³"}
+        assert "→" in footnotes[0] and "revised" in footnotes[1] and "FAQ" in footnotes[2]
+
+    def test_pdf_links_use_main_branch(self):
+        """cncf/curriculum's default branch is main; master only redirects."""
+        link = tracker._pdf_link({"1.31": ("a", "old-versions/CKA_Curriculum_v1.31.pdf")}, "1.31")
+        assert link == "https://github.com/cncf/curriculum/blob/main/old-versions/CKA_Curriculum_v1.31.pdf"
+        assert tracker.CURRICULUM_RAW.endswith("/cncf/curriculum/main")
+
     def test_footnotes_global_numbering(self):
         """Footnote numbers continue from start parameter for global numbering."""
         diffs = [("1.31", "1.32", "changed-no-detail", [])]
@@ -429,45 +478,6 @@ class TestIntent2TopicChanges:
 class TestMidVersionRevision:
     """Detect mid-version curriculum updates."""
 
-    def test_filter_removes_file_moves(self):
-        """Commits matching another version's switch date are filtered out."""
-        # v1.29 has 2 commits: file move (2024-05-28) and initial (2024-02-06)
-        # v1.30 switch_date is 2024-05-28 → the file move matches
-        info_29 = {
-            "switch_date": date(2024, 2, 6),
-            "last_updated": date(2024, 5, 28),
-            "commit_count": 2,
-            "filename": "CKA_Curriculum_v1.29.pdf",
-            "first_sha": "aaa",
-            "latest_sha": "bbb",
-            "commit_dates": [date(2024, 5, 28), date(2024, 2, 6)],
-            "commit_shas": ["bbb", "aaa"],
-        }
-        switch_dates = {date(2024, 5, 28), date(2024, 2, 6)}  # v1.30 and v1.29
-        result = tracker._filter_revision_info({"1.29": info_29}, switch_dates)
-        assert "1.29" not in result
-
-    def test_filter_keeps_genuine_revision(self):
-        """Real mid-version revisions survive filtering."""
-        # v1.32 has 3 commits: file move (2025-07-03), revision (2025-04-08),
-        # initial (2025-02-25). v1.33 switch_date is 2025-07-03.
-        info_32 = {
-            "switch_date": date(2025, 2, 25),
-            "last_updated": date(2025, 7, 3),
-            "commit_count": 3,
-            "filename": "CKS_Curriculum v1.32.pdf",
-            "first_sha": "aaa",
-            "latest_sha": "ccc",
-            "commit_dates": [date(2025, 7, 3), date(2025, 4, 8), date(2025, 2, 25)],
-            "commit_shas": ["ccc", "bbb", "aaa"],
-        }
-        switch_dates = {date(2025, 7, 3), date(2025, 2, 25)}
-        result = tracker._filter_revision_info({"1.32": info_32}, switch_dates)
-        assert "1.32" in result
-        # last_updated/latest_sha should point to the revision, not the file move
-        assert result["1.32"]["last_updated"] == date(2025, 4, 8)
-        assert result["1.32"]["latest_sha"] == "bbb"
-
     def test_detection_from_commit_count(self):
         """commit_count > 1 in tracker.json means the PDF was updated after initial publish."""
         tracker._errors.clear()
@@ -510,33 +520,6 @@ class TestMidVersionRevision:
         for cert in ("CKA", "CKAD", "CKS"):
             assert data[cert]["curriculum_revised"] is False
             assert data[cert]["revision_date"] is None
-
-    def test_file_move_not_flagged_as_revision(self):
-        """A version with commit_count=2 where the 2nd commit is a file move
-        should not be flagged as revised."""
-        tracker._errors.clear()
-
-        def mock_cert_switch(cert, minor):
-            dates = {"1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
-            if minor not in dates:
-                return None
-            # v1.34 has 2 commits: file move on v1.35's switch date, and initial
-            if minor == "1.34":
-                return _switch(
-                    dates[minor], commit_count=2,
-                    last_updated=date(2026, 3, 3),  # matches v1.35 switch
-                    commit_dates=[date(2026, 3, 3), date(2025, 10, 28)],
-                    commit_shas=["bbb", "aaa"])
-            return _switch(dates[minor])
-
-        with patch.object(tracker, "released_versions", return_value=SAMPLE_ENDOFLIFE), \
-             patch.object(tracker, "cert_switch_date", side_effect=mock_cert_switch), \
-             patch.object(tracker, "next_release_date", return_value=date(2026, 4, 22)), \
-             patch.object(tracker, "diff_curricula", return_value=([], {})):
-            _, _, data = tracker.generate(today=date(2026, 3, 17))
-
-        # v1.34 file move should be filtered out, not a revision
-        assert data["CKA"]["curriculum_revised"] is False
 
     def test_revision_footnote_without_pymupdf(self):
         """Revised version gets a footnote with links when detail unavailable."""
@@ -1019,6 +1002,8 @@ class TestTacticEFaqValidation:
         # Table shows the estimated date, ~-marked, with an explanatory footnote
         assert "~2026-03-17" in output
         assert "switch date estimated via" in output
+        assert "(https://docs.linuxfoundation.org/tc-docs/certification/faq-cka-ckad-cks#what-application-version-is-running-in-the-exam-environment): first seen 2026-03-17" in output
+        assert "CNCF has not published" not in output
 
     def test_faq_override_reuses_persisted_date(self):
         """Later runs reuse the confirmed date from tracker.json, silently."""
@@ -1029,7 +1014,7 @@ class TestTacticEFaqValidation:
         assert code == 0
         assert data["CKS"]["version"] == "1.35"
         assert data["CKS"]["faq_confirmed"] == "2026-03-01"
-        assert "2026-03-01" in output
+        assert "estimated via [FAQ CKA, CKAD & CKS]" in output and ": first seen 2026-03-01" in output
         assert not tracker._warnings
         assert not tracker._errors
 
@@ -1110,6 +1095,212 @@ class TestTacticEFaqValidation:
         assert tracker._version_key("2.0") > tracker._version_key("1.99")
 
 
+# --- Skipped versions and past FAQ-only switches ---
+
+@pytest.fixture(autouse=True)
+def _no_faq_switches():
+    """Isolate tests from the repo's real FAQ_SWITCHES."""
+    with patch.object(tracker, "FAQ_SWITCHES", {}):
+        yield
+
+
+SAMPLE_ENDOFLIFE_137 = [
+    {"cycle": "1.37", "releaseDate": "2026-08-26", "eol": "2027-10-28", "latest": "1.37.1"},
+    {"cycle": "1.36", "releaseDate": "2026-04-22", "eol": "2027-06-28", "latest": "1.36.4"},
+] + SAMPLE_ENDOFLIFE[:5]
+
+
+def _skipped_136_switch(cert, minor):
+    """Exams went 1.35 → 1.37; CKS 1.35 never had a curriculum PDF."""
+    dates = {"1.37": date(2026, 10, 15), "1.35": date(2026, 3, 3),
+             "1.34": date(2025, 10, 28), "1.33": date(2025, 7, 3)}
+    if cert == "CKS":
+        dates.pop("1.35")
+    return _switch(dates[minor]) if minor in dates else None
+
+
+class TestSkippedVersions:
+    """A version the exam jumped over is history, not an overdue prediction."""
+
+    TODAY = date(2026, 12, 2)
+
+    def _generate(self, faq_switches=None, cert_switch=_skipped_136_switch):
+        with patch.object(tracker, "released_versions", return_value=SAMPLE_ENDOFLIFE_137), \
+             patch.object(tracker, "cert_switch_date", side_effect=cert_switch), \
+             patch.object(tracker, "next_release_date", return_value=date(2026, 12, 16)), \
+             patch.object(tracker, "diff_curricula", return_value=([], {})), \
+             patch.object(tracker, "FAQ_SWITCHES", faq_switches or {}):
+            return tracker.generate(today=self.TODAY)
+
+    @staticmethod
+    def _row(output, cert, minor):
+        section = output.split(f"### [{cert}]")[1].split("### ")[0]
+        return next(l for l in section.splitlines() if l.startswith(f"| {minor} "))
+
+    def test_format_table_marks_skipped_row(self):
+        """No switch below a real switch → 'skipped', no Day, no Days, no Overdue."""
+        rows = [
+            ("1.37", date(2026, 8, 26), date(2026, 10, 15), True, False, False),
+            ("1.36", date(2026, 4, 22), None, True, False, False),
+            ("1.35", date(2025, 12, 17), date(2026, 3, 3), True, False, False),
+        ]
+        lines = tracker.format_table("CKA", rows, 65, "Tue", self.TODAY)
+        row = next(l for l in lines if l.startswith("| 1.36 "))
+        assert row == "| 1.36 | 2026-04-22  | skipped     |      |    — |"
+        assert "Overdue" not in "\n".join(lines)
+
+    def test_fixed_rows_still_get_eol_marker(self):
+        """Skipped and FAQ-estimated rows gain the EOL * like any other row."""
+        rows = [
+            ("1.37", date(2026, 8, 26), date(2026, 11, 3), True, False, False),
+            ("1.36", date(2026, 4, 22), None, False, False, False),
+            ("1.35", date(2025, 12, 17), date(2026, 5, 28), False, False, False),
+        ]
+        lines = tracker.format_table("CKS", rows, 69, "Tue", self.TODAY,
+                                     estimated={"1.35"})
+        assert "| 1.36 | 2026-04-22* | skipped     |      |    — |" in lines
+        assert any(l.startswith("| 1.35 | 2025-12-17* | ~2026-05-28 ") for l in lines)
+
+    def test_format_table_no_switch_above_switches_is_not_skipped(self):
+        """A future version without a date is a dash, not 'skipped'."""
+        rows = [
+            ("1.38", None, None, True, True, False),
+            ("1.37", date(2026, 8, 26), date(2026, 10, 15), True, False, False),
+        ]
+        lines = tracker.format_table("CKA", rows, 65, "Tue", self.TODAY)
+        assert "skipped" not in "\n".join(lines)
+
+    def test_predicted_row_does_not_mark_older_rows_skipped(self):
+        """Only a real switch makes older date-less rows skipped."""
+        rows = [
+            ("1.37", date(2026, 8, 26), date(2026, 10, 28), True, False, True),
+            ("1.36", date(2026, 4, 22), None, True, False, False),
+        ]
+        lines = tracker.format_table("CKA", rows, 63, "Wed", self.TODAY)
+        assert "skipped" not in "\n".join(lines)
+
+    def test_skipped_version_not_predicted_nor_overdue(self):
+        """End to end: 1.36 has no prediction, the table no Overdue column."""
+        output, code, data = self._generate()
+
+        assert code == 0
+        for cert in ("CKA", "CKAD", "CKS"):
+            assert "skipped" in self._row(output, cert, "1.36")
+            assert data[cert]["overdue"] is False
+            assert data[cert]["version"] == "1.37"
+        assert "Overdue" not in output
+
+    def test_upcoming_version_still_predicted(self):
+        """The next version keeps its ~prediction after a skip."""
+        output, _, _ = self._generate()
+        assert "~" in self._row(output, "CKA", "1.38")
+
+    def test_skipped_version_does_not_affect_version_in(self):
+        """version_in_* stay on the current version, never the skipped one."""
+        _, _, data = self._generate()
+        for key in ("version_in_1w", "version_in_2w", "version_in_1m"):
+            assert data["CKA"][key] == "1.37"
+
+    def test_cks_135_without_faq_switch_is_skipped(self):
+        """Without a known FAQ date, CKS 1.35 also reads 'skipped'."""
+        output, _, _ = self._generate()
+        assert "skipped" in self._row(output, "CKS", "1.35")
+
+    def test_faq_switch_restores_estimated_row_and_footnote(self):
+        """A past FAQ-only switch keeps its ~date, ~Days and footnote."""
+        output, code, data = self._generate({"CKS": {"1.35": (date(2026, 5, 28), "still v1.34 on 2026-05-27")}})
+
+        assert code == 0
+        row = self._row(output, "CKS", "1.35")
+        assert "~2026-05-28 ¹" in row
+        assert "~Thu" in row and "~162" in row
+        assert "¹ v1.35 switch date estimated via" in output
+        assert "(https://docs.linuxfoundation.org/tc-docs/certification/faq-cka-ckad-cks#what-application-version-is-running-in-the-exam-environment): still v1.34 on 2026-05-27" in output
+        assert "CNCF has not published" not in output
+        assert data["CKS"]["overdue"] is False
+        assert data["CKS"]["version"] == "1.37"
+        assert "faq_confirmed" not in data["CKS"]
+        # 1.36 is still skipped; CKA is unaffected
+        assert "skipped" in self._row(output, "CKS", "1.36")
+        assert "~" not in self._row(output, "CKA", "1.35")
+
+    def test_faq_switch_does_not_feed_prediction_average(self):
+        """The estimated date stays out of the lag average and its basis."""
+        without, _, _ = self._generate()
+        with_faq, _, _ = self._generate({"CKS": {"1.35": (date(2026, 5, 28), "still v1.34 on 2026-05-27")}})
+        legend = lambda out: next(l for l in out.split("### [CKS]")[1].splitlines()
+                                  if l.startswith("~ Predicted")).removesuffix("<br>")
+        assert legend(without) == legend(with_faq)
+
+    def test_commit_switch_wins_over_faq_switch(self):
+        """If the curriculum PDF appears after all, the commit date is used."""
+        def cks_has_135(cert, minor):
+            dates = {"1.37": date(2026, 10, 15), "1.35": date(2026, 3, 3),
+                     "1.34": date(2025, 10, 28), "1.33": date(2025, 7, 3)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        output, _, _ = self._generate({"CKS": {"1.35": (date(2026, 5, 28), "still v1.34 on 2026-05-27")}},
+                                      cert_switch=cks_has_135)
+        row = self._row(output, "CKS", "1.35")
+        assert "2026-03-03" in row and "~" not in row
+        assert "estimated via" not in output
+
+    @staticmethod
+    def _legend(output, cert):
+        section = output.split(f"### [{cert}]")[1]
+        return next(l for l in section.splitlines() if l.startswith("~ Predicted"))
+
+    def test_catch_up_switch_left_out_of_average(self):
+        """The 1.37 switch after skipped 1.36 (50d) does not feed the average."""
+        output, _, _ = self._generate()
+        # 1.35: 76d, 1.34: 62d, 1.33: 71d → 70d; with 1.37 it would be 65d
+        assert "K8s GA + 70d avg (v1.33–v1.35)" in self._legend(output, "CKA")
+
+    def test_switch_without_skip_stays_in_average(self):
+        """Without a skipped version below it, 1.37 counts as usual."""
+        def no_skip(cert, minor):
+            dates = {"1.37": date(2026, 10, 15), "1.36": date(2026, 6, 30),
+                     "1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        output, _, _ = self._generate(cert_switch=no_skip)
+        assert "(v1.34–v1.37)" in self._legend(output, "CKA")
+
+    def test_gap_at_bottom_is_missing_data_not_skip(self):
+        """Rows without a switch below the oldest switch read '—', not 'skipped'."""
+        rows = [
+            ("1.37", date(2026, 8, 26), date(2026, 10, 15), True, False, False),
+            ("1.36", date(2026, 4, 22), None, True, False, False),
+        ]
+        lines = tracker.format_table("CKA", rows, 65, "Tue", self.TODAY)
+        assert "| 1.36 | 2026-04-22  | —           |      |    — |" in lines
+
+    def test_gap_at_bottom_does_not_exclude_switch_from_average(self):
+        """A switch above missing old data is no catch-up."""
+        def old_data_missing(cert, minor):
+            dates = {"1.37": date(2026, 10, 15), "1.36": date(2026, 6, 30)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        output, _, _ = self._generate(cert_switch=old_data_missing)
+        assert "(v1.36–v1.37)" in self._legend(output, "CKA")
+
+    def test_faq_switch_ignored_while_version_is_predicted(self):
+        """A live (not yet skipped) prediction is left to the FAQ override."""
+        def cks_lagging(cert, minor):
+            dates = {"1.34": date(2025, 10, 28), "1.33": date(2025, 7, 3)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        with patch.object(tracker, "released_versions", return_value=SAMPLE_ENDOFLIFE), \
+             patch.object(tracker, "cert_switch_date", side_effect=cks_lagging), \
+             patch.object(tracker, "next_release_date", return_value=date(2026, 4, 22)), \
+             patch.object(tracker, "diff_curricula", return_value=([], {})), \
+             patch.object(tracker, "FAQ_SWITCHES", {"CKS": {"1.35": (date(2026, 5, 28), "still v1.34 on 2026-05-27")}}):
+            output, _, data = tracker.generate(today=date(2026, 3, 17))
+
+        assert "2026-05-28" not in output
+        assert data["CKS"]["overdue"] is True
+
+
 # --- Intent 4: Schema validation catches bad data ---
 
 class TestIntent4Validation:
@@ -1149,6 +1340,17 @@ class TestIntent4Validation:
 
 class TestIntent4ExitCodes:
     """Script exits with correct codes so the workflow knows what to do."""
+
+    def test_exit_2_on_new_major_version(self):
+        """A Kubernetes 2.x release fails loudly instead of adding a wrong 1.x row."""
+        versions = [{"cycle": "2.0", "releaseDate": "2030-04-22", "eol": False}] + SAMPLE_ENDOFLIFE
+        with patch.object(tracker, "released_versions", return_value=versions), \
+             patch.object(tracker, "next_release_date") as nrd:
+            output, code, data = tracker.generate(today=date(2030, 5, 1))
+        assert code == 2
+        assert output is None and data is None
+        assert [e["source"] for e in tracker._errors] == ["version-major"]
+        nrd.assert_not_called()
 
     def test_exit_2_when_no_versions(self):
         """Critical failure when K8s versions can't be fetched."""
@@ -1283,16 +1485,284 @@ class TestTacticDFallbacks:
         assert result["commit_count"] == 1
 
 
+
+def _commit(day, sha):
+    return {"commit": {"committer": {"date": f"{day}T12:00:00Z"}}, "sha": sha}
+
+
+class TestRootListingFilter:
+    """A file gone from the repo root: its newest commit is the move/removal."""
+
+    # CKAD v1.35 as in cncf/curriculum: added 2026-02-25, root copy removed 2026-10-15
+    COMMITS = [_commit("2026-10-15", "d57cd5d"), _commit("2026-02-25", "d50919e")]
+
+    def _info(self, root, commits=None):
+        def mock_fetch(url):
+            if url == tracker.CURRICULUM_CONTENTS:
+                if isinstance(root, Exception):
+                    raise root
+                return [{"name": n} for n in root]
+            return commits or self.COMMITS
+
+        tracker._root_listing, tracker._root_listing_loaded = None, False  # new run
+        with patch.object(tracker, "fetch_json", side_effect=mock_fetch):
+            return tracker._cert_switch_from_patterns("CKAD", "1.35")
+
+    def test_removed_file_drops_removal_commit(self):
+        """Removal is no revision: one commit left, links point to the real file."""
+        info = self._info(root=["CKAD_Curriculum_v1.37.pdf"])
+        assert info["commit_count"] == 1
+        assert info["switch_date"] == date(2026, 2, 25)
+        assert info["last_updated"] == date(2026, 2, 25)
+        assert info["latest_sha"] == "d50919e"
+        assert info["commit_dates"] == [date(2026, 2, 25)]
+
+    def test_file_in_root_keeps_all_commits(self):
+        """A file still in the root keeps its newest commit as a revision."""
+        info = self._info(root=["CKAD_Curriculum_v1.35.pdf"])
+        assert info["commit_count"] == 2
+        assert info["latest_sha"] == "d57cd5d"
+
+    def test_genuine_revision_before_move_is_kept(self):
+        """Only the move is dropped; an earlier real revision survives."""
+        commits = [_commit("2026-10-15", "move"), _commit("2026-05-19", "rev"),
+                   _commit("2026-02-25", "add")]
+        info = self._info(root=[], commits=commits)
+        assert info["commit_count"] == 2
+        assert info["last_updated"] == date(2026, 5, 19)
+        assert info["latest_sha"] == "rev"
+        assert info["switch_date"] == date(2026, 2, 25)
+
+    def test_single_commit_never_emptied(self):
+        """A lone commit is kept even if the file is absent from the root."""
+        info = self._info(root=[], commits=[_commit("2026-02-25", "add")])
+        assert info["commit_count"] == 1
+        assert info["switch_date"] == date(2026, 2, 25)
+
+    def test_removed_file_recorded_in_cache(self):
+        """A file gone from the live listing is persisted for later runs."""
+        self._info(root=["CKAD_Curriculum_v1.37.pdf"])
+        assert tracker._diff_cache["root_removed"] == ["CKAD_Curriculum_v1.35.pdf"]
+        assert tracker._diff_cache_dirty
+
+    def test_listing_failure_uses_cached_removal(self):
+        """A failed listing falls back to the cache: the removal stays dropped."""
+        self._info(root=["CKAD_Curriculum_v1.37.pdf"])
+        info = self._info(root=URLError("timeout"))
+        assert info["commit_count"] == 1
+        assert info["latest_sha"] == "d50919e"
+        assert [w["source"] for w in tracker._warnings] == ["curriculum-root"]
+        assert not tracker._errors
+
+    def test_listing_failure_without_cache_keeps_commits(self):
+        """No listing and no cached entry: nothing is dropped, one warning."""
+        info = self._info(root=URLError("timeout"))
+        assert info["commit_count"] == 2
+        assert tracker._diff_cache["root_removed"] == []
+        assert [w["source"] for w in tracker._warnings] == ["curriculum-root"]
+
+    def test_listing_fetched_once_per_run_even_on_failure(self):
+        """A down API costs one request (one timeout), not one per version."""
+        calls = []
+
+        def mock_fetch(url):
+            if url == tracker.CURRICULUM_CONTENTS:
+                calls.append(url)
+                raise URLError("timeout")
+            return self.COMMITS
+
+        with patch.object(tracker, "fetch_json", side_effect=mock_fetch):
+            tracker._cert_switch_from_patterns("CKAD", "1.35")
+            tracker._cert_switch_from_patterns("CKA", "1.35")
+        assert len(calls) == 1
+        assert len(tracker._warnings) == 1
+
+    def test_listing_fetched_once_under_concurrent_prefetch(self):
+        """Parallel pre-fetch threads share one listing request."""
+        import threading
+        import time
+        calls = []
+
+        def slow_fetch(url):
+            calls.append(url)
+            time.sleep(0.05)
+            return [{"name": "CKAD_Curriculum_v1.37.pdf"}]
+
+        with patch.object(tracker, "fetch_json", side_effect=slow_fetch):
+            threads = [threading.Thread(target=tracker._gone_from_root,
+                                        args=(f"CKAD_Curriculum_v1.3{i}.pdf",))
+                       for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert len(calls) == 1
+        assert len(tracker._diff_cache["root_removed"]) == 6  # none is v1.37
+
+    def test_reappeared_file_leaves_cache(self):
+        """A file back in the root is no longer treated as removed."""
+        self._info(root=["CKAD_Curriculum_v1.37.pdf"])
+        info = self._info(root=["CKAD_Curriculum_v1.35.pdf"])
+        assert info["commit_count"] == 2
+        assert tracker._diff_cache["root_removed"] == []
+
+    def test_cache_roundtrip_keeps_removed_files(self, tmp_path, monkeypatch):
+        """root_removed survives save and reload; junk entries are ignored."""
+        monkeypatch.chdir(tmp_path)
+        tracker._cache_root_removed("CKAD_Curriculum_v1.35.pdf", True)
+        tracker.save_diff_cache()
+        tracker._diff_cache = None
+        assert tracker._load_diff_cache()["root_removed"] == ["CKAD_Curriculum_v1.35.pdf"]
+
+        (tmp_path / "diff-cache.json").write_text('{"root_removed": ["a.pdf", 3]}')
+        tracker._diff_cache = None
+        assert tracker._load_diff_cache()["root_removed"] == ["a.pdf"]
+
+
+
+class TestCuratedFootnotes:
+    """Hand-written footnote texts replace the generated ones."""
+
+    FILE_INFO = {"1.32": ("old", "old-versions/CKAD_Curriculum_v1.32.pdf"),
+                 "1.33": ("new", "CKAD_Curriculum_v1.33.pdf")}
+    DIFF = [("1.32", "1.33", "changed", ["-• Kuztomize", "+• Kustomize"])]
+
+    def _footnotes(self, curated, diffs=None, file_info=None, revision_info=None):
+        with patch.object(tracker, "CURATED_FOOTNOTES", curated):
+            _, footnotes, _ = tracker.build_topic_footnotes(
+                "CKAD", diffs if diffs is not None else self.DIFF,
+                file_info or self.FILE_INFO, ["1.33", "1.32"], 0, revision_info)
+        return footnotes
+
+    def test_pair_uses_curated_text(self):
+        fns = self._footnotes({"old:new": "fixed typo: Ku~~z~~stomize"})
+        assert fns == ["¹ v1.32 → v1.33: fixed typo: Ku~~z~~stomize"]
+
+    def test_pair_links_placeholder_expands(self):
+        fns = self._footnotes({"old:new": "Added: X. {links}"})
+        assert "Added: X. [v1.32 curriculum](" in fns[0]
+        assert "· [v1.33 curriculum](" in fns[0]
+        assert "{links}" not in fns[0]
+
+    def test_pair_without_curated_text_is_generated(self):
+        fns = self._footnotes({})
+        assert fns == ["¹ v1.32 → v1.33 topics changed: Removed: Kuztomize · Added: Kustomize"]
+
+    def test_curated_text_follows_sha_not_version(self):
+        """A new blob (e.g. a re-published PDF) falls back to generated text."""
+        info = dict(self.FILE_INFO, **{"1.33": ("newer", "CKAD_Curriculum_v1.33.pdf")})
+        fns = self._footnotes({"old:new": "fixed typo"}, file_info=info)
+        assert "Removed: Kuztomize" in fns[0]
+
+    def test_revision_uses_curated_text_without_download(self):
+        info = _switch(date(2025, 2, 18), commit_count=2, last_updated=date(2025, 5, 19))
+        with patch.object(tracker, "CURATED_FOOTNOTES", {"aaa:bbb": "fixed minor typos"}), \
+             patch.object(tracker, "download_pdf_at_sha") as dl:
+            assert tracker._diff_revision(info) == "fixed minor typos"
+        dl.assert_not_called()
+
+    def test_curated_keys_are_sha_pairs(self):
+        for key in tracker.CURATED_FOOTNOTES:
+            assert re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", key), key
+
+    def test_curated_texts_cite_no_footnote_numbers(self):
+        """Footnote numbers shift; a curated text must not reference one."""
+        for text in tracker.CURATED_FOOTNOTES.values():
+            assert not set(text) & set(tracker.SUPERSCRIPTS), text
+
+
+
+class TestPdfNeededMarker:
+    """CI installs PyMuPDF only when a run needed it for an uncached diff."""
+
+    FILE_INFO = {"1.32": ("old", "a.pdf"), "1.33": ("new", "b.pdf")}
+
+    def _diff(self, cached=False):
+        if cached:
+            tracker._cache_pair("old", "new", "identical", [])
+        with patch.object(tracker, "get_curriculum_shas", return_value=self.FILE_INFO), \
+             patch.object(tracker, "HAS_FITZ", False), \
+             patch.object(tracker, "download_pdf") as dl:
+            tracker.diff_curricula("CKAD", ["1.32", "1.33"])
+        dl.assert_not_called()
+
+    def test_uncached_pair_without_pymupdf_sets_marker(self, tmp_path, monkeypatch):
+        marker = tmp_path / "pdf-needed"
+        monkeypatch.setenv("PDF_NEEDED_MARKER", str(marker))
+        self._diff()
+        tracker.report_pdf_needed()
+        assert marker.exists()
+        assert [w["source"] for w in tracker._warnings] == ["pymupdf"]
+        assert not tracker._errors
+
+    def test_cached_pair_needs_no_pymupdf(self, tmp_path, monkeypatch):
+        marker = tmp_path / "pdf-needed"
+        monkeypatch.setenv("PDF_NEEDED_MARKER", str(marker))
+        self._diff(cached=True)
+        tracker.report_pdf_needed()
+        assert not marker.exists()
+        assert not tracker._warnings
+
+    def test_no_marker_file_without_env_var(self, tmp_path, monkeypatch):
+        """Local runs only warn; no file appears."""
+        monkeypatch.delenv("PDF_NEEDED_MARKER", raising=False)
+        monkeypatch.chdir(tmp_path)
+        self._diff()
+        tracker.report_pdf_needed()
+        assert list(tmp_path.iterdir()) == []
+        assert [w["source"] for w in tracker._warnings] == ["pymupdf"]
+
+    def test_uncached_revision_sets_flag(self):
+        info = _switch(date(2025, 2, 18), commit_count=2, last_updated=date(2025, 5, 19))
+        with patch.object(tracker, "HAS_FITZ", False):
+            assert tracker._diff_revision(info) is None
+        assert tracker._pdf_needed
+
+    def test_curated_revision_needs_no_pymupdf(self):
+        info = _switch(date(2025, 2, 18), commit_count=2, last_updated=date(2025, 5, 19))
+        with patch.object(tracker, "HAS_FITZ", False), \
+             patch.object(tracker, "CURATED_FOOTNOTES", {"aaa:bbb": "typo"}):
+            tracker._diff_revision(info)
+        assert not tracker._pdf_needed
+
+
+class TestCrashExitCode:
+    """A crash must exit 2 (critical), never 1 (degraded, which CI commits)."""
+
+    def test_uncaught_exception_exits_2(self):
+        with patch.object(tracker, "main", side_effect=RuntimeError("boom")), \
+             pytest.raises(SystemExit) as exc:
+            tracker.run()
+        assert exc.value.code == 2
+
+    @pytest.mark.parametrize("code", [0, 1, 2])
+    def test_regular_exit_codes_pass_through(self, code):
+        with patch.object(tracker, "main", side_effect=SystemExit(code)), \
+             pytest.raises(SystemExit) as exc:
+            tracker.run()
+        assert exc.value.code == code
+
+    def test_keyboard_interrupt_passes_through(self):
+        with patch.object(tracker, "main", side_effect=KeyboardInterrupt), \
+             pytest.raises(KeyboardInterrupt):
+            tracker.run()
+
+
 # --- SHA-keyed diff cache ---
 
 @pytest.fixture(autouse=True)
 def _fresh_diff_cache():
     """Isolate every test from the repo's diff-cache.json and from each other."""
-    tracker._diff_cache = {"pairs": {}, "revisions": {}}
+    tracker._diff_cache = {"pairs": {}, "revisions": {}, "root_removed": []}
     tracker._diff_cache_dirty = False
+    tracker._diff_cache_corrupt = False
+    tracker._pdf_needed = False
+    tracker._root_listing, tracker._root_listing_loaded = None, False
     yield
     tracker._diff_cache = None
     tracker._diff_cache_dirty = False
+    tracker._diff_cache_corrupt = False
+    tracker._root_listing, tracker._root_listing_loaded = None, False
 
 
 class TestDiffCache:
@@ -1384,9 +1854,43 @@ class TestDiffCache:
         cache_file.write_text("{not json")
         monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(cache_file))
         tracker._diff_cache = None
-        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}}
+        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": []}
+        assert [e["source"] for e in tracker._errors] == ["diff-cache"]
+
+    @pytest.mark.parametrize("content", ["{not json", "[1, 2]"])
+    def test_corrupt_cache_file_never_overwritten(self, tmp_path, monkeypatch, content):
+        """New entries in a run must not replace an unreadable file."""
+        cache_file = tmp_path / "diff-cache.json"
+        cache_file.write_text(content)
+        monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(cache_file))
+        tracker._diff_cache = None
+        tracker._cache_pair("aaa", "bbb", "changed", [])
+        tracker.save_diff_cache()
+        assert cache_file.read_text() == content
+
+    def test_missing_cache_file_is_no_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(tmp_path / "nope.json"))
+        tracker._diff_cache = None
+        tracker._load_diff_cache()
+        assert not tracker._errors
+
+    def test_atomic_write_keeps_old_file_on_failure(self, tmp_path):
+        """A failing dump leaves the previous file intact and cleans up .tmp."""
+        path = tmp_path / "tracker.json"
+        path.write_text('{"old": true}\n')
+        with pytest.raises(TypeError):
+            tracker._write_json_atomic(str(path), {"bad": object()})
+        assert path.read_text() == '{"old": true}\n'
+        assert [p.name for p in tmp_path.iterdir()] == ["tracker.json"]
+
+    def test_atomic_write_replaces_and_cleans_up(self, tmp_path):
+        path = tmp_path / "tracker.json"
+        path.write_text("{}\n")
+        tracker._write_json_atomic(str(path), {"new": 1})
+        assert path.read_text() == '{\n  "new": 1\n}\n'
+        assert [p.name for p in tmp_path.iterdir()] == ["tracker.json"]
 
     def test_missing_cache_file_starts_fresh(self, tmp_path, monkeypatch):
         monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(tmp_path / "nope.json"))
         tracker._diff_cache = None
-        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}}
+        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": []}

@@ -26,13 +26,21 @@ Schema validation (Tactic C):
 
 Caching:
   - diff-cache.json stores PDF diff results keyed by immutable git blob/commit
-    SHAs, so entries never go stale; committed by CI alongside tracker.json
+    SHAs, so entries never go stale; committed by CI alongside tracker.json.
+    It is written atomically; a corrupt file is reported and left untouched
+    (CI opens an issue for it)
+  - Hand-written footnote texts live in CURATED_FOOTNOTES (not in the cache,
+    which may be rebuilt)
+  - An uncaught exception exits 2 (critical), so a crash is never committed
   - GitHub API responses (including 404s) are cached in memory for the run
   - Auth: GH_TOKEN/GITHUB_TOKEN env, else `gh auth token`; a rejected token
     (401) retries that request unauthenticated instead of failing the run
 
 Requires: python 3.9+, gh CLI (optional, used for authenticated GitHub API).
-Optional: pymupdf (for detailed topic change extraction).
+Optional: pymupdf (for detailed topic change extraction). Only needed when a
+PDF diff is not cached yet: without it the run warns and, if the env var
+PDF_NEEDED_MARKER names a path, creates that file so CI can install PyMuPDF
+and run again.
 """
 
 import base64
@@ -42,6 +50,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -69,6 +78,47 @@ CERT_PAGES = {
     "CKA": "https://training.linuxfoundation.org/certification/certified-kubernetes-administrator-cka/",
     "CKAD": "https://training.linuxfoundation.org/certification/certified-kubernetes-application-developer-ckad/",
     "CKS": "https://training.linuxfoundation.org/certification/certified-kubernetes-security-specialist/",
+}
+
+# Past switches known only from the LF FAQ (CNCF never published a curriculum
+# PDF). While the FAQ is ahead of the commits, the estimated date persists via
+# tracker.json (faq_confirmed); once a newer version switches, that state ends
+# and the date is kept here, so the row stays fixed instead of showing "skipped".
+# Value: (estimated date, footnote note giving the evidence for it).
+FAQ_SWITCHES = {
+    "CKS": {"1.35": (date(2026, 5, 28),
+                     "still v1.34 on 2026-05-27 (Wayback Machine), v1.35 by 2026-07-04")},
+}
+
+# Hand-written footnote texts, replacing the generated ones. Keys:
+#   cross-version change: "<old blob SHA>:<new blob SHA>" (diff-cache pairs)
+#   mid-version revision: "<first commit SHA>:<latest commit SHA>"
+# "{links}" expands to the links to both curriculum PDFs. Don't cite footnote
+# numbers: they shift when footnotes are added or removed.
+CURATED_FOOTNOTES = {
+    # CKA v1.31 → v1.32
+    "4539732a2ffd8e75d3da21ccefc1c69fa98bdfa3:7732bda869493f67ae13705b6e8a0b79831e3541":
+        "Added: Helm & Kustomize, CRDs & operators, extension interfaces "
+        "(CNI, CSI, CRI), Gateway API, Network Policies, workload autoscaling, "
+        "Pod admission. Removed: etcd backup and restore, choosing a CNI plugin, "
+        "host networking. {links}",
+    # CKAD v1.31 → v1.32
+    "3d7e15e42ec77d68c31dcda1fd7ec484333bb5d9:f246fdcf39bb89ae9c38f61cede7ca247eb63b23":
+        "no topic changes, sections reordered; typos introduced: "
+        "Kustomize -> Kuztomize, deprecations -> depreciations",
+    # CKAD v1.32 → v1.33
+    "f246fdcf39bb89ae9c38f61cede7ca247eb63b23:64b0a75980923921ec5b0ecc54fceaaea3ef5a3e":
+        "fixed typo: Ku~~z~~stomize",
+    # CKS v1.32 → v1.33
+    "fa242c851e357470dfc4b26af230fc617685a7db:6867a1b1a563fd159047bec4ec1551ca19da83bd":
+        "no topic changes beyond the 2025-04-08 v1.32 revision (Istio)",
+    # CKAD v1.32 revision 2025-05-19
+    "1fa184a08f525048ba57578ea7a313649086c777:4d459532d84bf838ae70a6f449e01e9e5c4cfee6":
+        "fixed minor typos: De~~velo~~ployment. Understand~~ing~~ requests, "
+        "limits, and quotas. Understand Application -> Understand Application Security.",
+    # CKS v1.32 revision 2025-04-08
+    "c8f984fc6212a34dc632973bcdd2f1c951187e63:ce9e7b1d44fc812d69138de5d12e0909488f8246":
+        "Added *Istio* to: Implement Pod-to-Pod encryption (Cilium, Istio)",
 }
 
 
@@ -150,8 +200,22 @@ def _get_github_token():
     return _token
 
 
+_url_locks = {}
+_url_locks_guard = threading.Lock()
+
+
 def fetch_json(url):
-    """Fetch JSON with in-memory caching and authenticated headers for GitHub API."""
+    """Fetch JSON with in-memory caching and authenticated headers for GitHub API.
+
+    Concurrent calls for one URL (pre-fetch threads) wait for a single request.
+    """
+    with _url_locks_guard:
+        lock = _url_locks.setdefault(url, threading.Lock())
+    with lock:
+        return _fetch_json(url)
+
+
+def _fetch_json(url):
     if url in _json_cache:
         data = _json_cache[url]
         if data is None:
@@ -255,6 +319,77 @@ def _parse_commit_dates(commits):
     return dates, shas
 
 
+_root_listing = None
+_root_listing_loaded = False
+_root_listing_lock = threading.RLock()  # pre-fetch threads ask concurrently
+
+
+def _root_files():
+    """Names of the files in the curriculum repo root, or None if unavailable.
+
+    Fetched once per run, failure included, so a down API costs one timeout.
+    """
+    global _root_listing, _root_listing_loaded
+    with _root_listing_lock:
+        if _root_listing_loaded:
+            return _root_listing
+        try:
+            contents = fetch_json(CURRICULUM_CONTENTS)
+        except Exception as e:
+            contents = e
+        if isinstance(contents, list):
+            _root_listing = {f.get("name") for f in contents if isinstance(f, dict)}
+        else:
+            log_warning("curriculum-root",
+                        f"Could not list the curriculum repo root ({contents}); "
+                        f"using the cached list of files gone from the root")
+        _root_listing_loaded = True
+    return _root_listing
+
+
+def _gone_from_root(filename):
+    """Whether filename was moved out of or deleted from the repo root.
+
+    The live listing decides and updates the cached set in diff-cache.json;
+    without a listing the cached set answers. Files only leave the root, so
+    the set does not go stale; one that reappears is taken out again.
+    """
+    with _root_listing_lock:
+        gone = _load_diff_cache()["root_removed"]
+        root = _root_files()
+        if root is None:
+            return filename in gone
+        if filename not in root:
+            _cache_root_removed(filename, True)
+            return True
+        if filename in gone:
+            _cache_root_removed(filename, False)
+        return False
+
+
+def _switch_info(filename, commits):
+    """Build the switch-info dict from a file's commits (newest first).
+
+    A file that is no longer in the repo root was moved to old-versions/ or
+    deleted. Its newest commit is that move or removal, not a curriculum
+    revision (the file does not exist at that commit), so it is dropped.
+    """
+    validate_commits(commits)
+    dates, shas = _parse_commit_dates(commits)
+    if len(dates) > 1 and _gone_from_root(filename):
+        dates, shas = dates[1:], shas[1:]
+    return {
+        "switch_date": dates[-1],
+        "last_updated": dates[0],
+        "commit_count": len(dates),
+        "filename": filename,
+        "first_sha": shas[-1],
+        "latest_sha": shas[0],
+        "commit_dates": dates,
+        "commit_shas": shas,
+    }
+
+
 def cert_switch_date(cert, minor):
     """Get cert switch info. Primary: commits by filename. Fallback: list contents + regex.
 
@@ -287,18 +422,7 @@ def _cert_switch_from_patterns(cert, minor):
         try:
             commits = fetch_json(url)
             if commits:
-                validate_commits(commits)
-                dates, shas = _parse_commit_dates(commits)
-                return {
-                    "switch_date": dates[-1],
-                    "last_updated": dates[0],
-                    "commit_count": len(commits),
-                    "filename": filename,
-                    "first_sha": shas[-1],
-                    "latest_sha": shas[0],
-                    "commit_dates": dates,
-                    "commit_shas": shas,
-                }
+                return _switch_info(filename, commits)
         except (URLError, KeyError, IndexError, ValueError):
             continue
     return None
@@ -321,18 +445,7 @@ def _cert_switch_from_contents(cert, minor):
             url = f"{CURRICULUM_COMMITS}?path={quote(name)}"
             commits = fetch_json(url)
             if commits:
-                validate_commits(commits)
-                dates, shas = _parse_commit_dates(commits)
-                return {
-                    "switch_date": dates[-1],
-                    "last_updated": dates[0],
-                    "commit_count": len(commits),
-                    "filename": name,
-                    "first_sha": shas[-1],
-                    "latest_sha": shas[0],
-                    "commit_dates": dates,
-                    "commit_shas": shas,
-                }
+                return _switch_info(name, commits)
     return None
 
 
@@ -499,38 +612,14 @@ def filter_outliers(recent, reference, sigma=OUTLIER_SIGMA):
 
 # --- Table building ---
 
-def _filter_revision_info(revision_info, switch_dates_set):
-    """Remove false-positive revisions caused by file moves.
-
-    When CNCF publishes a new version, the old file is moved to
-    old-versions/, creating an extra commit. These commits have dates
-    matching another version's switch_date and should be excluded.
-
-    Returns filtered revision_info with updated last_updated/latest_sha
-    pointing to the most recent genuine revision commit.
-    """
-    filtered = {}
-    for ver, info in revision_info.items():
-        # Intermediate dates = all commit dates except the initial publish
-        intermediate = list(zip(info["commit_dates"][:-1],
-                                info["commit_shas"][:-1]))
-        # Keep only dates that don't match any version's switch date
-        real = [(d, s) for d, s in intermediate if d not in switch_dates_set]
-        if real:
-            info = dict(info)
-            info["last_updated"] = real[0][0]
-            info["latest_sha"] = real[0][1]
-            filtered[ver] = info
-    return filtered
-
-
 def build_cert_data(cert, all_versions, next_minor, next_ga, today):
     """Collect switch dates and compute predictions for one cert.
 
-    Returns (rows, avg_lag, day_name, revision_info) where each row is:
+    Returns (rows, avg_lag, day_name, revision_info, basis) where each row is:
         (minor, ga, switch, supported, ga_predicted, sw_predicted)
     and revision_info is {version: switch_info_dict} for versions with
-    genuine mid-version curriculum revisions (file moves excluded).
+    mid-version curriculum revisions (moves and removals are dropped by
+    _switch_info).
     """
     # Pre-fetch switch dates for next_minor and historical versions concurrently
     versions_to_fetch = [next_minor] + [v["cycle"] for v in all_versions[:HISTORICAL]]
@@ -538,49 +627,58 @@ def build_cert_data(cert, all_versions, next_minor, next_ga, today):
         list(pool.map(lambda m: cert_switch_date(cert, m), versions_to_fetch))
 
     hist = []
-    raw_revision_info = {}
+    revision_info = {}
     for v in all_versions[:HISTORICAL]:
         minor = v["cycle"]
         ga = date.fromisoformat(v["releaseDate"])
         info = cert_switch_date(cert, minor)
         switch = info["switch_date"] if info else None
         if info and info["commit_count"] > 1:
-            raw_revision_info[minor] = info
+            revision_info[minor] = info
         eol = date.fromisoformat(v["eol"]) if isinstance(v["eol"], str) else None
         supported = eol is None or eol > today
         hist.append((minor, ga, switch, supported))
 
-    pairs_with_data = [(ga, sw) for _, ga, sw, _ in hist if sw]
-    all_deltas = [(sw - ga).days for ga, sw in pairs_with_data]
+    # A switch right after a skipped version is a one-off catch-up (1.35 → 1.37
+    # came unusually soon after GA), not a normal lag: keep it out of the average
+    # (skipped = no switch between two switches; a gap at the bottom is
+    # missing data, not a skip)
+    catch_up = {hist[i][0] for i in range(len(hist) - 1)
+                if hist[i][2] and not hist[i + 1][2]
+                and any(h[2] for h in hist[i + 2:])}
+    lag_data = [(minor, ga, sw) for minor, ga, sw, _ in hist
+                if sw and minor not in catch_up]
+    all_deltas = [(sw - ga).days for _, ga, sw in lag_data]
     deltas = filter_outliers(all_deltas[:PREDICTION_WINDOW], all_deltas)
+    # Prediction basis: the versions whose switches feed the average
+    window = [minor for minor, _, _ in lag_data[:PREDICTION_WINDOW]]
+    basis = f"v{window[-1]}–v{window[0]}" if window else None
     # Weekday vote uses ALL historical switches
-    all_switch_dates = [sw for _, sw in pairs_with_data]
+    all_switch_dates = [sw for _, _, sw, _ in hist if sw]
 
     # Next version
     next_info = cert_switch_date(cert, next_minor)
     next_switch = next_info["switch_date"] if next_info else None
     if next_info and next_info["commit_count"] > 1:
-        raw_revision_info[next_minor] = next_info
+        revision_info[next_minor] = next_info
     rows = []
     sw_predicted = False
     if not next_switch and next_ga and deltas:
         next_switch, _, _ = predict_switch(next_ga, deltas, all_switch_dates)
         sw_predicted = True
     rows.append((next_minor, next_ga, next_switch, True, True, sw_predicted))
+    newer_switched = next_switch is not None and not sw_predicted
 
-    # Historical — predict for GA'd versions where cert hasn't switched yet
+    # Historical — predict for GA'd versions where cert hasn't switched yet;
+    # a version without a switch below a newer switch was skipped: no prediction
     for minor, ga, switch, supported in hist:
         sw_predicted = False
-        if not switch and ga <= today and deltas:
+        if switch:
+            newer_switched = True
+        elif ga <= today and deltas and not newer_switched:
             switch, _, _ = predict_switch(ga, deltas, all_switch_dates)
             sw_predicted = True
         rows.append((minor, ga, switch, supported, False, sw_predicted))
-
-    # Filter out false-positive revisions from file moves
-    switch_dates_set = {sw for _, _, sw, _ in hist if sw}
-    if next_info:
-        switch_dates_set.add(next_info["switch_date"])
-    revision_info = _filter_revision_info(raw_revision_info, switch_dates_set)
 
     avg_lag = round(sum(deltas) / len(deltas)) if deltas else 0
     day_name = ""
@@ -589,7 +687,7 @@ def build_cert_data(cert, all_versions, next_minor, next_ga, today):
         common_day = weekdays.most_common(1)[0][0]
         day_name = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][common_day]
 
-    return rows, avg_lag, day_name, revision_info
+    return rows, avg_lag, day_name, revision_info, basis
 
 
 def format_table(cert, rows, avg_lag, day_name, today, markers=None,
@@ -600,6 +698,8 @@ def format_table(cert, rows, avg_lag, day_name, today, markers=None,
     basis: version range feeding the prediction average, e.g. "v1.31–v1.34".
     estimated: versions whose switch date is an estimate (FAQ-derived) —
     shown ~-marked like predictions, but never counted as overdue.
+    A version without a switch date between two switched ones (rows are
+    newest first) was skipped by the exam and is shown as such.
     """
     lines = []
 
@@ -621,7 +721,8 @@ def format_table(cert, rows, avg_lag, day_name, today, markers=None,
     lines.append(h)
     lines.append(s)
 
-    for minor, ga, switch, supported, ga_pred, sw_pred in rows:
+    real = [i for i, r in enumerate(rows) if r[2] and not r[5]]
+    for i, (minor, ga, switch, supported, ga_pred, sw_pred) in enumerate(rows):
         gp = "~" if ga_pred else ""
         sp = "~" if sw_pred or minor in (estimated or ()) else ""
         eol = "*" if not supported else ""
@@ -636,7 +737,7 @@ def format_table(cert, rows, avg_lag, day_name, today, markers=None,
             delta = (switch - ga).days if ga else None
             delta_str = f"{sp}{delta}" if delta is not None else "—"
         else:
-            sw_str = "—"
+            sw_str = "skipped" if real and real[0] < i < real[-1] else "—"
             day_str = ""
             delta_str = "—"
         row = f"| {minor:<4} | {ga_str:<11} | {sw_str:<12}| {day_str:<4} | {delta_str:>4} |"
@@ -657,8 +758,8 @@ def format_table(cert, rows, avg_lag, day_name, today, markers=None,
 
 # --- Curriculum diff (Intent 2: Warn for changes in topics) ---
 
-CURRICULUM_RAW = "https://raw.githubusercontent.com/cncf/curriculum/master"
-CURRICULUM_GITHUB = "https://github.com/cncf/curriculum/blob/master"
+CURRICULUM_RAW = "https://raw.githubusercontent.com/cncf/curriculum/main"
+CURRICULUM_GITHUB = "https://github.com/cncf/curriculum/blob/main"
 MAJOR_DIFF_THRESHOLD = 15  # changed lines — above this, link to PDFs instead
 SUPERSCRIPTS = "¹²³⁴⁵⁶⁷⁸⁹"
 
@@ -680,29 +781,50 @@ except ImportError:
 # same SHA pair always diffs to the same result. Caching by SHA pair never
 # goes stale and needs no invalidation. Only definitive results are cached;
 # transient failures (download errors, missing PyMuPDF) are retried next run.
+# root_removed lists curriculum files known to be gone from the repo root: the
+# fallback when the root listing fails (see _gone_from_root).
 
 DIFF_CACHE_FILE = "diff-cache.json"
 
 _diff_cache = None
 _diff_cache_dirty = False
+_diff_cache_corrupt = False  # unreadable file on disk: never overwrite it
+_pdf_needed = False  # a cache miss needed PyMuPDF, which is not installed
+
+
+def _need_pdf():
+    """Record that an uncached PDF diff was skipped for lack of PyMuPDF."""
+    global _pdf_needed
+    _pdf_needed = True
 
 
 def _load_diff_cache():
     """Load the diff cache from disk (lazily, once). Returns the cache dict."""
-    global _diff_cache
+    global _diff_cache, _diff_cache_corrupt
     if _diff_cache is None:
         try:
             with open(DIFF_CACHE_FILE) as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             data = {}
+        except (OSError, ValueError) as e:
+            data = e
         if not isinstance(data, dict):
+            # A hand edit or merge left it unreadable: run without the cache,
+            # and keep the file for repair instead of replacing it
+            log_error("diff-cache", f"{DIFF_CACHE_FILE} is unreadable "
+                      f"({data if isinstance(data, Exception) else type(data).__name__}); "
+                      f"running without it, file left untouched")
+            _diff_cache_corrupt = True
             data = {}
         pairs = data.get("pairs")
         revisions = data.get("revisions")
+        removed = data.get("root_removed")
         _diff_cache = {
             "pairs": pairs if isinstance(pairs, dict) else {},
             "revisions": revisions if isinstance(revisions, dict) else {},
+            "root_removed": ([n for n in removed if isinstance(n, str)]
+                             if isinstance(removed, list) else []),
         }
     return _diff_cache
 
@@ -724,12 +846,54 @@ def _cache_revision(first_sha, latest_sha, detail):
     _diff_cache_dirty = True
 
 
-def save_diff_cache():
-    """Write the diff cache to disk if it gained entries this run."""
-    if _diff_cache_dirty:
-        with open(DIFF_CACHE_FILE, "w") as f:
-            json.dump(_diff_cache, f, indent=2)
+def _cache_root_removed(filename, removed):
+    """Add filename to (removed=True) or drop it from the gone-from-root list."""
+    global _diff_cache_dirty
+    gone = _load_diff_cache()["root_removed"]
+    if removed and filename not in gone:
+        gone.append(filename)
+        gone.sort()
+        _diff_cache_dirty = True
+    elif not removed and filename in gone:
+        gone.remove(filename)
+        _diff_cache_dirty = True
+
+
+def _write_json_atomic(path, data):
+    """Write JSON via a temp file + rename: a crash never leaves half a file."""
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
             f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_diff_cache():
+    """Write the diff cache to disk if it gained entries this run.
+
+    An unreadable cache file is never overwritten, so it can be repaired.
+    """
+    if _diff_cache_dirty and not _diff_cache_corrupt:
+        _write_json_atomic(DIFF_CACHE_FILE, _diff_cache)
+
+
+def report_pdf_needed():
+    """Warn about PDF diffs skipped for lack of PyMuPDF; mark it for CI."""
+    if not _pdf_needed:
+        return
+    log_warning("pymupdf", "uncached curriculum PDF diff skipped: PyMuPDF "
+                "is not installed (pip install PyMuPDF)")
+    marker = os.environ.get("PDF_NEEDED_MARKER")
+    if marker:
+        with open(marker, "w") as f:
+            f.write("PyMuPDF needed for an uncached PDF diff\n")
 
 
 def get_curriculum_shas(cert):
@@ -853,6 +1017,7 @@ def diff_curricula(cert, versions):
 
         # Not cached — try Method 2: download + PyMuPDF text diff
         if not HAS_FITZ:
+            _need_pdf()
             results.append((old_ver, new_ver, "changed-no-detail", []))
             continue
 
@@ -962,11 +1127,14 @@ def _diff_revision(info):
     and compares as sets. Returns a change summary string or None.
     """
     key = f"{info['first_sha']}:{info['latest_sha']}"
+    if key in CURATED_FOOTNOTES:
+        return CURATED_FOOTNOTES[key]
     revisions = _load_diff_cache()["revisions"]
     if key in revisions:
         return revisions[key]
 
     if not HAS_FITZ:
+        _need_pdf()
         return None
 
     import os
@@ -1010,11 +1178,16 @@ def _pdf_link(file_info, version):
     return f"{CURRICULUM_GITHUB}/{quote(entry[1])}"
 
 
-def build_topic_footnotes(cert, diffs, file_info, row_order, start=0, revision_info=None):
-    """Build superscript footnotes for topic changes and mid-version revisions.
+def build_topic_footnotes(cert, diffs, file_info, row_order, start=0,
+                          revision_info=None, estimated=None):
+    """Build superscript footnotes for topic changes, mid-version revisions
+    and FAQ-estimated switch dates.
+
+    Footnotes are numbered in table order (top to bottom); within one row:
+    topic change, then revision, then FAQ estimate.
 
     Returns (markers, footnotes, n) where:
-    - markers: {version: superscript_char} for versions with changes
+    - markers: {version: superscript_chars} for versions with footnotes
     - footnotes: list of footnote lines in table order
     - n: next available footnote number (for global numbering across certs)
     """
@@ -1024,73 +1197,80 @@ def build_topic_footnotes(cert, diffs, file_info, row_order, start=0, revision_i
         if status not in ("identical", "unavailable"):
             change_map[new_ver] = (old_ver, new_ver, status, diff_lines)
 
-    markers = {}
-    footnotes = []
-    n = start
+    entries = []  # (row index, kind, version, footnote text without superscript)
 
-    for ver in row_order:
+    for row, ver in enumerate(row_order):
         if ver not in change_map:
             continue
         old_ver, new_ver, status, diff_lines = change_map[ver]
-        sup = SUPERSCRIPTS[n] if n < len(SUPERSCRIPTS) else f"[{n + 1}]"
-        markers[ver] = sup
-
         old_url = _pdf_link(file_info, old_ver)
         new_url = _pdf_link(file_info, new_ver)
 
         is_major = (status == "changed-no-detail"
                     or _count_changes(diff_lines) > MAJOR_DIFF_THRESHOLD)
 
-        if is_major:
+        curated = None
+        if file_info.get(old_ver) and file_info.get(new_ver):
+            curated = CURATED_FOOTNOTES.get(
+                f"{file_info[old_ver][0]}:{file_info[new_ver][0]}")
+
+        if curated:
+            links = (f"[v{old_ver} curriculum]({old_url}) · "
+                     f"[v{new_ver} curriculum]({new_url})")
+            text = f"v{old_ver} → v{new_ver}: " + curated.replace("{links}", links)
+        elif is_major:
             if old_url and new_url:
-                footnotes.append(
-                    f"{sup} v{old_ver} → v{new_ver} topics changed: "
-                    f"[v{old_ver} curriculum]({old_url}) · "
-                    f"[v{new_ver} curriculum]({new_url})")
+                text = (f"v{old_ver} → v{new_ver} topics changed: "
+                        f"[v{old_ver} curriculum]({old_url}) · "
+                        f"[v{new_ver} curriculum]({new_url})")
             else:
-                footnotes.append(f"{sup} v{old_ver} → v{new_ver}: topics changed")
+                text = f"v{old_ver} → v{new_ver}: topics changed"
         else:
             added, removed = _extract_topic_changes(diff_lines)
             if added or removed:
                 parts = ([f"Removed: {t}" for t in removed]
                          + [f"Added: {t}" for t in added])
-                footnotes.append(
-                    f"{sup} v{old_ver} → v{new_ver} topics changed: "
-                    + " · ".join(parts))
+                text = f"v{old_ver} → v{new_ver} topics changed: " + " · ".join(parts)
             else:
-                footnotes.append(
-                    f"{sup} v{old_ver} → v{new_ver}: minor formatting changes")
-
-        n += 1
+                text = f"v{old_ver} → v{new_ver}: minor formatting changes"
+        entries.append((row, 0, ver, text))
 
     # Mid-version revision footnotes
-    if revision_info:
-        for ver in row_order:
-            if ver not in revision_info:
-                continue
-            info = revision_info[ver]
-            sup = SUPERSCRIPTS[n] if n < len(SUPERSCRIPTS) else f"[{n + 1}]"
-            if ver in markers:
-                markers[ver] += sup
-            else:
-                markers[ver] = sup
+    for row, ver in enumerate(row_order):
+        if not revision_info or ver not in revision_info:
+            continue
+        info = revision_info[ver]
+        detail = _diff_revision(info)
+        base = f"v{ver} curriculum revised {info['last_updated'].isoformat()}"
+        if detail:
+            text = f"{base}: {detail}"
+        else:
+            initial_url = (f"https://github.com/cncf/curriculum/blob/"
+                           f"{info['first_sha']}/{quote(info['filename'])}")
+            revised_url = (f"https://github.com/cncf/curriculum/blob/"
+                           f"{info['latest_sha']}/{quote(info['filename'])}")
+            text = f"{base}: [initial]({initial_url}) · [revised]({revised_url})"
+        entries.append((row, 1, ver, text))
 
-            detail = _diff_revision(info)
-            base = (f"{sup} v{ver} curriculum revised "
-                    f"{info['last_updated'].isoformat()}")
-            if detail:
-                footnotes.append(f"{base}: {detail}")
-            else:
-                initial_url = (f"https://github.com/cncf/curriculum/blob/"
-                               f"{info['first_sha']}/{quote(info['filename'])}")
-                revised_url = (f"https://github.com/cncf/curriculum/blob/"
-                               f"{info['latest_sha']}/{quote(info['filename'])}")
-                footnotes.append(
-                    f"{base}: "
-                    f"[initial]({initial_url}) · "
-                    f"[revised]({revised_url})")
+    # Switch dates estimated via the LF FAQ (no curriculum PDF); the note gives
+    # the evidence: FAQ_SWITCHES text, or "first seen <date>" for a live estimate
+    notes = estimated if isinstance(estimated, dict) else dict.fromkeys(estimated or ())
+    for row, ver in enumerate(row_order):
+        if ver in notes:
+            note = notes[ver]
+            entries.append((row, 2, ver,
+                            f"v{ver} switch date estimated via "
+                            f"[FAQ CKA, CKAD & CKS]({LF_FAQ_ANCHOR})"
+                            + (f": {note}" if note else "")))
 
-            n += 1
+    markers = {}
+    footnotes = []
+    n = start
+    for _, _, ver, text in sorted(entries, key=lambda e: (e[0], e[1])):
+        sup = SUPERSCRIPTS[n] if n < len(SUPERSCRIPTS) else f"[{n + 1}]"
+        markers[ver] = markers.get(ver, "") + sup
+        footnotes.append(f"{sup} {text}")
+        n += 1
 
     return markers, footnotes, n
 
@@ -1133,7 +1313,15 @@ def generate(today=None):
         return None, 2, None
 
     latest = all_versions[0]
-    latest_minor = int(latest["cycle"].split(".")[1])
+    major, minor = latest["cycle"].split(".")[:2]
+    if major != "1":
+        # next_minor below assumes 1.x; a new major would silently add a
+        # wrong row, so fail loudly instead (exit 2 opens an issue)
+        log_error("version-major",
+                  f"Kubernetes v{latest['cycle']} released: the tracker assumes "
+                  f"major version 1; update the next-version logic")
+        return None, 2, None
+    latest_minor = int(minor)
     next_minor = f"1.{latest_minor + 1}"
     next_ga = next_release_date(next_minor)
 
@@ -1159,17 +1347,11 @@ def generate(today=None):
     footnote_num = 0
     tracker_data = {"updated": today.isoformat()}
     for cert in CERTS:
-        rows, avg_lag, day_name, revision_info = build_cert_data(cert, all_versions, next_minor, next_ga, today)
+        rows, avg_lag, day_name, revision_info, basis = build_cert_data(cert, all_versions, next_minor, next_ga, today)
         # Check if we got any actual switch data
         actual_switches = sum(1 for _, _, sw, _, _, sp in rows if sw and not sp)
         if actual_switches > 0:
             certs_with_data += 1
-
-        # Prediction basis: the historical versions whose commit-derived
-        # switches feed the average (computed before any FAQ row patching)
-        hist_switched = [r[0] for r in rows[1:] if r[2] and not r[5]]
-        window = hist_switched[:PREDICTION_WINDOW]
-        basis = f"v{window[-1]}–v{window[0]}" if window else None
 
         # Intent 3: current version and overdue state from commit data
         current_version = None
@@ -1184,12 +1366,12 @@ def generate(today=None):
         # Tactic E: FAQ may supersede commit data (confirmation persists
         # across runs via tracker.json, so this is expected state, not an error)
         faq_confirmed = None
-        estimated = set()
+        estimated = {}  # version -> footnote note with the evidence
         override = _faq_override(cert, current_version, faq_versions, prev_tracker, today)
         if override:
             current_version, faq_confirmed = override
             overdue = False
-            estimated.add(current_version)
+            estimated[current_version] = f"first seen {faq_confirmed.isoformat()}"
             rows = [
                 (minor, ga,
                  faq_confirmed if minor == current_version else switch,
@@ -1198,19 +1380,21 @@ def generate(today=None):
                 for minor, ga, switch, supported, ga_pred, sw_pred in rows
             ]
 
+        # Past FAQ-only switches: fixed estimated date instead of "skipped"
+        known = FAQ_SWITCHES.get(cert, {})
+        patched = []
+        for minor, ga, switch, supported, ga_pred, sw_pred in rows:
+            if minor in known and switch is None:
+                switch, estimated[minor] = known[minor]
+            patched.append((minor, ga, switch, supported, ga_pred, sw_pred))
+        rows = patched
+
         # Intent 2: topic changes
         diffs, file_info = diff_curricula(cert, diff_versions)
         row_order = [r[0] for r in rows]
         markers, footnotes, footnote_num = build_topic_footnotes(
-            cert, diffs, file_info, row_order, footnote_num, revision_info)
-
-        if faq_confirmed:
-            sup = SUPERSCRIPTS[footnote_num] if footnote_num < len(SUPERSCRIPTS) else f"[{footnote_num + 1}]"
-            markers[current_version] = markers.get(current_version, "") + sup
-            footnotes.append(
-                f"{sup} v{current_version} switch date estimated via "
-                f"[FAQ CKA, CKAD & CKS]({LF_FAQ_ANCHOR}); CNCF has not published a curriculum PDF")
-            footnote_num += 1
+            cert, diffs, file_info, row_order, footnote_num, revision_info,
+            estimated)
 
         # topics_changed: cross-version diff (separate from mid-version revision)
         topics_changed = False
@@ -1291,10 +1475,12 @@ def main():
             lines.extend(format_diff_output(cert, diffs))
 
         print("\n".join(lines), end="")
+        report_pdf_needed()
         save_diff_cache()
         sys.exit(1 if _errors else 0)
 
     output, exit_code, tracker_data = generate()
+    report_pdf_needed()
 
     if _warnings:
         print(f"\n--- Warnings ({len(_warnings)}) ---", file=sys.stderr)
@@ -1312,13 +1498,27 @@ def main():
         print("FATAL: Could not generate output", file=sys.stderr)
 
     if tracker_data:
-        with open("tracker.json", "w") as f:
-            json.dump(tracker_data, f, indent=2)
-            f.write("\n")
+        _write_json_atomic("tracker.json", tracker_data)
 
     save_diff_cache()
     sys.exit(exit_code)
 
 
+def run():
+    """main(), with any uncaught exception mapped to exit 2 (critical).
+
+    Python exits 1 on a crash, which CI reads as "degraded" and commits.
+    """
+    try:
+        main()
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        print("FATAL: unexpected exception", file=sys.stderr)
+        sys.exit(2)
+
+
 if __name__ == "__main__":
-    main()
+    run()

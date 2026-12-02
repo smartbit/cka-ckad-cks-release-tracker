@@ -4,3 +4,5 @@ __pycache__/
 stderr.log
 tables.md
 errors.log
+*.tmp
+pdf-needed
