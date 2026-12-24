@@ -13,7 +13,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -211,12 +211,34 @@ class TestIntent2TopicChanges:
             results, _ = tracker.diff_curricula("CKA", ["1.31", "1.32"])
         assert results[0][2] == "changed-no-detail"
 
-    def test_missing_sha_is_unavailable(self):
-        """If a version's SHA can't be fetched, report 'unavailable'."""
+    def test_version_without_pdf_is_passed_over(self):
+        """v1.36 was skipped: v1.37 is compared with v1.35."""
+        shas = {
+            "1.34": ("aaa", "old-versions/CKA_Curriculum_v1.34.pdf"),
+            "1.35": ("aaa", "old-versions/CKA_Curriculum_v1.35.pdf"),
+            "1.37": ("bbb", "CKA_Curriculum.pdf"),
+        }
+        tracker._diff_cache["pairs"]["aaa:bbb"] = {"status": "changed", "diff_lines": ["+• New"]}
+        with patch.object(tracker, "get_curriculum_shas", return_value=shas):
+            results, _ = tracker.diff_curricula("CKA", ["1.34", "1.35", "1.36", "1.37"])
+        assert results == [("1.34", "1.35", "identical", []),
+                           ("1.35", "1.37", "changed", ["+• New"])]
+
+    def test_newest_version_without_pdf_has_no_result(self):
         shas = {"1.31": ("aaa", "old-versions/CKA_Curriculum_v1.31.pdf")}
         with patch.object(tracker, "get_curriculum_shas", return_value=shas):
             results, _ = tracker.diff_curricula("CKA", ["1.31", "1.32"])
-        assert results[0][2] == "unavailable"
+        assert results == []
+
+    def test_since_limits_results_not_the_comparison(self):
+        """Older versions are only used as "previous", also across a gap."""
+        shas = {v: (v, f"old-versions/CKA_Curriculum_v{v}.pdf")
+                for v in ("1.9", "1.33", "1.35", "1.37", "1.38")}
+        with patch.object(tracker, "get_curriculum_shas", return_value=shas), \
+             patch.object(tracker, "HAS_FITZ", False):
+            results, _ = tracker.diff_curricula(
+                "CKA", ["1.9", "1.33", "1.34", "1.35", "1.36", "1.37", "1.38"], since="1.37")
+        assert [r[:2] for r in results] == [("1.35", "1.37"), ("1.37", "1.38")]
 
     def test_count_changes(self):
         diff_lines = ["--- a", "+++ b", "@@ -1 +1 @@", "-old", "+new", " context"]
@@ -298,7 +320,11 @@ class TestIntent2TopicChanges:
         """cncf/curriculum's default branch is main; master only redirects."""
         link = tracker._pdf_link({"1.31": ("a", "old-versions/CKA_Curriculum_v1.31.pdf")}, "1.31")
         assert link == "https://github.com/cncf/curriculum/blob/main/old-versions/CKA_Curriculum_v1.31.pdf"
-        assert tracker.CURRICULUM_RAW.endswith("/cncf/curriculum/main")
+        with patch.object(tracker, "_download", return_value=b"%PDF") as dl:
+            Path(tracker.download_pdf("old-versions/CKA_Curriculum_v1.35.pdf")).unlink()
+        assert dl.call_args.args[0].full_url == (
+            "https://raw.githubusercontent.com/cncf/curriculum/main/"
+            "old-versions/CKA_Curriculum_v1.35.pdf")
 
     def test_footnotes_global_numbering(self):
         """Footnote numbers continue from start parameter for global numbering."""
@@ -352,15 +378,6 @@ class TestIntent2TopicChanges:
         assert footnotes == []
         assert n == 0
 
-    def test_footnotes_skip_unavailable(self):
-        """Unavailable pairs get no markers."""
-        diffs = [("1.29", "1.30", "unavailable", [])]
-        row_order = ["1.30"]
-        markers, footnotes, n = tracker.build_topic_footnotes("CKA", diffs, {}, row_order)
-        assert markers == {}
-        assert footnotes == []
-        assert n == 0
-
     def test_footnotes_changed_no_detail_shows_links(self):
         """changed-no-detail (no PyMuPDF) still shows PDF links."""
         diffs = [("1.31", "1.32", "changed-no-detail", [])]
@@ -383,7 +400,7 @@ class TestIntent2TopicChanges:
         assert "+new" in text
 
     def test_format_diff_output_changed_no_detail(self):
-        """--diff format renders changed-no-detail like unavailable."""
+        """--diff format says so when a changed PDF could not be read."""
         diffs = [("1.31", "1.32", "changed-no-detail", [])]
         lines = tracker.format_diff_output("CKA", diffs)
         text = "\n".join(lines)
@@ -397,7 +414,7 @@ class TestIntent2TopicChanges:
             dates = {"1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
             return _switch(dates[minor]) if minor in dates else None
 
-        def mock_diff(cert, versions):
+        def mock_diff(cert, versions, since=None):
             if cert == "CKA":
                 return [("1.31", "1.32", "changed-no-detail", [])], {
                     "1.31": ("a", "old-versions/CKA_Curriculum_v1.31.pdf"),
@@ -447,7 +464,7 @@ class TestIntent2TopicChanges:
             dates = {"1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
             return _switch(dates[minor]) if minor in dates else None
 
-        def mock_diff(cert, versions):
+        def mock_diff(cert, versions, since=None):
             if cert == "CKA":
                 return [
                     ("1.31", "1.32", "changed-no-detail", []),
@@ -723,7 +740,7 @@ class TestMidVersionRevision:
         }
 
         with patch.object(tracker, "HAS_FITZ", True), \
-             patch.object(tracker, "download_pdf_at_sha",
+             patch.object(tracker, "download_pdf",
                          side_effect=["old.pdf", "new.pdf"]), \
              patch.object(tracker, "extract_pdf_text",
                          side_effect=[old_lines, new_lines]), \
@@ -783,7 +800,7 @@ class TestIntent3TrackerJson:
             dates = {"1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
             return _switch(dates[minor]) if minor in dates else None
 
-        def mock_diff(cert, versions):
+        def mock_diff(cert, versions, since=None):
             if cert == "CKA":
                 return [("1.34", "1.35", "changed-no-detail", [])], {
                     "1.34": ("a", "old-versions/CKA_Curriculum_v1.34.pdf"),
@@ -1657,7 +1674,7 @@ class TestCuratedFootnotes:
     def test_revision_uses_curated_text_without_download(self):
         info = _switch(date(2025, 2, 18), commit_count=2, last_updated=date(2025, 5, 19))
         with patch.object(tracker, "CURATED_FOOTNOTES", {"aaa:bbb": "fixed minor typos"}), \
-             patch.object(tracker, "download_pdf_at_sha") as dl:
+             patch.object(tracker, "download_pdf") as dl:
             assert tracker._diff_revision(info) == "fixed minor typos"
         dl.assert_not_called()
 
@@ -1753,12 +1770,17 @@ class TestCrashExitCode:
 @pytest.fixture(autouse=True)
 def _fresh_diff_cache():
     """Isolate every test from the repo's diff-cache.json and from each other."""
-    tracker._diff_cache = {"pairs": {}, "revisions": {}, "root_removed": []}
+    tracker._diff_cache = {"pairs": {}, "revisions": {}, "root_removed": [],
+                                              "readme_versions": {}}
     tracker._diff_cache_dirty = False
     tracker._diff_cache_corrupt = False
     tracker._pdf_needed = False
     tracker._root_listing, tracker._root_listing_loaded = None, False
-    yield
+    # No version labels, no waiting between attempts, unless a test sets them
+    tracker._readme_history = {cert: [] for cert in tracker.CERTS}
+    with patch.object(tracker, "RETRY_DELAYS", (0, 0)):
+        yield
+    tracker._readme_history = None
     tracker._diff_cache = None
     tracker._diff_cache_dirty = False
     tracker._diff_cache_corrupt = False
@@ -1809,7 +1831,7 @@ class TestDiffCache:
     def test_revision_cache_hit_skips_download(self):
         tracker._diff_cache["revisions"]["first:latest"] = "Added: Istio"
         info = {"first_sha": "first", "latest_sha": "latest", "filename": "x.pdf"}
-        with patch.object(tracker, "download_pdf_at_sha") as mock_dl:
+        with patch.object(tracker, "download_pdf") as mock_dl:
             assert tracker._diff_revision(info) == "Added: Istio"
         mock_dl.assert_not_called()
 
@@ -1817,13 +1839,13 @@ class TestDiffCache:
         """A cached 'no topic changes' result must not trigger a recompute."""
         tracker._diff_cache["revisions"]["first:latest"] = None
         info = {"first_sha": "first", "latest_sha": "latest", "filename": "x.pdf"}
-        with patch.object(tracker, "download_pdf_at_sha") as mock_dl:
+        with patch.object(tracker, "download_pdf") as mock_dl:
             assert tracker._diff_revision(info) is None
         mock_dl.assert_not_called()
 
     def test_revision_cache_populated_on_compute(self):
         info = {"first_sha": "first", "latest_sha": "latest", "filename": "x.pdf"}
-        with patch.object(tracker, "download_pdf_at_sha", return_value="/dev/null"), \
+        with patch.object(tracker, "download_pdf", return_value="/dev/null"), \
              patch.object(tracker, "extract_pdf_text",
                           side_effect=[["• Cilium"], ["• Cilium", "• Istio"]]), \
              patch.object(tracker, "HAS_FITZ", True), \
@@ -1854,7 +1876,8 @@ class TestDiffCache:
         cache_file.write_text("{not json")
         monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(cache_file))
         tracker._diff_cache = None
-        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": []}
+        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": [],
+                                              "readme_versions": {}}
         assert [e["source"] for e in tracker._errors] == ["diff-cache"]
 
     @pytest.mark.parametrize("content", ["{not json", "[1, 2]"])
@@ -1893,4 +1916,365 @@ class TestDiffCache:
     def test_missing_cache_file_starts_fresh(self, tmp_path, monkeypatch):
         monkeypatch.setattr(tracker, "DIFF_CACHE_FILE", str(tmp_path / "nope.json"))
         tracker._diff_cache = None
-        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": []}
+        assert tracker._load_diff_cache() == {"pairs": {}, "revisions": {}, "root_removed": [],
+                                              "readme_versions": {}}
+
+
+# --- Unversioned curriculum files (cncf/curriculum since 2026-12-10) ---
+
+SAMPLE_ENDOFLIFE_138 = [
+    {"cycle": "1.38", "releaseDate": "2026-12-16", "eol": "2028-02-28", "latest": "1.38.2"},
+] + SAMPLE_ENDOFLIFE_137[:6]
+
+
+class FakeCurriculum:
+    """cncf/curriculum served through fetch_json: files, commits, README labels."""
+
+    def __init__(self):
+        self.commits = {}  # path -> commits, newest first
+        self.readmes = {}  # commit SHA -> README text
+        self.head = ""     # README on main
+        self.root, self.old = [], []
+        self.urls = []
+
+    def commit(self, path, day, sha):
+        self.commits.setdefault(path, []).insert(0, _commit(day, sha))
+
+    def readme(self, day, sha, head=True, **versions):
+        text = "\n".join(f"* [Certified ({c})]({c}_Curriculum.pdf) (v{v})"
+                         for c, v in versions.items())
+        self.commit("README.md", day, sha)
+        self.readmes[sha] = text
+        if head:
+            self.head = text
+
+    def fetch(self, url):
+        import base64
+        from urllib.parse import parse_qs, urlparse
+        self.urls.append(url)
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        if url == tracker.CURRICULUM_CONTENTS:
+            return self.root
+        if parsed.path.endswith("/contents/old-versions"):
+            return self.old
+        if parsed.path.endswith("/contents/README.md"):
+            text = self.readmes[query["ref"][0]] if "ref" in query else self.head
+            return {"content": base64.b64encode(text.encode()).decode()}
+        if parsed.path.endswith("/commits"):
+            return self.commits.get(query["path"][0], [])
+        raise AssertionError(f"unexpected request: {url}")
+
+
+@pytest.fixture
+def curriculum():
+    """The real state on 2026-12-24: files renamed, all exams on v1.37."""
+    repo = FakeCurriculum()
+    for cert, day in (("CKA", "2026-10-15"), ("CKAD", "2026-10-01"), ("CKS", "2026-11-03")):
+        versioned = tracker.CERT_FILE_PATTERNS[cert][0].format(v="1.37")
+        repo.commit(versioned, day, f"add-{cert}")
+        repo.commit(versioned, "2026-12-10", "rename")
+        repo.commit(f"{cert}_Curriculum.pdf", "2026-12-10", "rename")
+        repo.root.append({"name": f"{cert}_Curriculum.pdf", "sha": f"blob-{cert}-137"})
+    repo.readme("2026-12-10", "rename", CKA="1.37", CKAD="1.37", CKS="1.37")
+    tracker._readme_history = None
+    with patch.object(tracker, "fetch_json", side_effect=repo.fetch):
+        yield repo
+
+
+class TestUnversionedCurriculum:
+    """<EXAM>_Curriculum.pdf: the version comes from the root README."""
+
+    def test_parse_readme_versions(self):
+        text = ("* [Certified Kubernetes Administrator (CKA)](CKA_Curriculum.pdf) (v1.38)\n"
+                "* [Certified Kubernetes Application Developer (CKAD)](CKAD_Curriculum.pdf) (v1.37)\n"
+                "* [Certified Kubernetes Security Specialist (CKS)](CKS_Curriculum.pdf)\n"
+                "* [Prometheus Certified Associate (PCA)](PCA_Curriculum.pdf) (v2.0)\n")
+        assert tracker._parse_readme_versions(text) == {"CKA": "1.38", "CKAD": "1.37"}
+
+    def test_rename_is_no_switch_and_no_revision(self, curriculum):
+        """v1.37 keeps the date it was published under its old name."""
+        info = tracker.cert_switch_date("CKA", "1.37")
+        assert info["switch_date"] == date(2026, 10, 15)
+        assert info["commit_count"] == 1
+        assert tracker.cert_switch_date("CKA", "1.38") is None
+
+    def test_switch_with_unchanged_pdf(self, curriculum):
+        """An identical PDF leaves no commit; label and archive give the date."""
+        curriculum.commit("old-versions/CKA_Curriculum_v1.37.pdf", "2027-02-23", "new")
+        curriculum.readme("2027-02-23", "new", CKA="1.38", CKAD="1.37", CKS="1.37")
+        info = tracker.cert_switch_date("CKA", "1.38")
+        assert info["switch_date"] == date(2027, 2, 23)
+        assert info["commit_count"] == 1
+        assert tracker.cert_switch_date("CKA", "1.37")["switch_date"] == date(2026, 10, 15)
+        assert tracker.cert_switch_date("CKAD", "1.38") is None
+
+    @pytest.mark.parametrize("archived, labelled", [
+        ("2027-02-23", "2027-03-15"),  # README label updated later
+        ("2027-03-15", "2027-02-23"),  # previous PDF archived later
+        (None, "2027-02-23"),          # previous PDF never archived
+    ])
+    def test_first_evidence_dates_the_switch(self, curriculum, archived, labelled):
+        if archived:
+            curriculum.commit("old-versions/CKA_Curriculum_v1.37.pdf", archived, "archive")
+        curriculum.readme(labelled, "label", CKA="1.38")
+        assert tracker.cert_switch_date("CKA", "1.38")["switch_date"] == date(2027, 2, 23)
+
+    def test_reverted_label_is_no_switch(self, curriculum):
+        curriculum.readme("2027-01-10", "typo", CKA="1.38")
+        curriculum.readme("2027-01-11", "revert", CKA="1.37")
+        assert tracker.cert_switch_date("CKA", "1.38") is None
+
+    def test_branch_commit_with_old_label_does_not_undo_switch(self, curriculum):
+        """A README edit on an older branch is dated later but shows v1.37."""
+        curriculum.readme("2027-02-23", "new", CKA="1.38")
+        curriculum.readme("2027-03-01", "branch", head=False, CKA="1.37")
+        assert tracker.cert_switch_date("CKA", "1.38")["switch_date"] == date(2027, 2, 23)
+
+    def test_skipped_version_has_no_switch(self, curriculum):
+        curriculum.readme("2027-06-20", "new", CKA="1.39")
+        assert tracker.cert_switch_date("CKA", "1.38") is None
+        assert tracker.cert_switch_date("CKA", "1.39")["switch_date"] == date(2027, 6, 20)
+
+    def test_changed_pdf_with_switch_is_no_revision(self, curriculum):
+        """PDF and README commits of one pull request can be days apart."""
+        curriculum.commit("CKA_Curriculum.pdf", "2027-02-20", "pdf")
+        curriculum.commit("old-versions/CKA_Curriculum_v1.37.pdf", "2027-02-23", "new")
+        curriculum.readme("2027-02-23", "new", CKA="1.38")
+        assert tracker.cert_switch_date("CKA", "1.37")["commit_count"] == 1
+        assert tracker.cert_switch_date("CKA", "1.38")["commit_count"] == 1
+
+    def test_mid_version_revision_belongs_to_live_version(self, curriculum):
+        curriculum.commit("CKA_Curriculum.pdf", "2027-01-20", "rev137")
+        curriculum.commit("CKA_Curriculum.pdf", "2027-02-23", "new")
+        curriculum.readme("2027-02-23", "new", CKA="1.38")
+        curriculum.commit("CKA_Curriculum.pdf", "2027-04-08", "rev138")
+
+        old = tracker.cert_switch_date("CKA", "1.37")
+        assert (old["switch_date"], old["last_updated"]) == (date(2026, 10, 15), date(2027, 1, 20))
+        assert (old["first_sha"], old["latest_sha"]) == ("rename", "rev137")
+        new = tracker.cert_switch_date("CKA", "1.38")
+        assert (new["switch_date"], new["last_updated"]) == (date(2027, 2, 23), date(2027, 4, 8))
+        assert (new["first_sha"], new["latest_sha"]) == ("new", "rev138")
+        assert new["filename"] == "CKA_Curriculum.pdf"
+
+    def test_readme_versions_cached_by_commit(self, curriculum):
+        """A later run fetches only the README at commits it has not seen."""
+        tracker.cert_switch_date("CKA", "1.38")
+        assert tracker._diff_cache["readme_versions"]["rename"]["CKA"] == "1.37"
+        assert tracker._diff_cache_dirty
+        curriculum.urls.clear()
+        tracker._readme_history = None
+        curriculum.readme("2027-02-23", "new", CKA="1.38", CKAD="1.37", CKS="1.37")
+        tracker.cert_switch_date("CKA", "1.38")
+        assert [u for u in curriculum.urls if "?ref=" in u] == [
+            f"{tracker.CURRICULUM_CONTENTS}README.md?ref=new"]
+
+    def test_incomplete_readme_versions_not_cached(self, curriculum):
+        """After a format change, an updated parser must see the commit again."""
+        curriculum.readme("2027-02-23", "new-format", CKA="1.38")
+        tracker.cert_switch_date("CKA", "1.38")
+        assert "new-format" not in tracker._diff_cache["readme_versions"]
+
+    def test_missing_label_is_reported(self, curriculum):
+        """A changed README format degrades the run instead of passing silently."""
+        curriculum.head = "* Certified Kubernetes Administrator (CKA)"
+        assert tracker.cert_switch_date("CKA", "1.37")["switch_date"] == date(2026, 10, 15)
+        assert "curriculum-readme-CKA" in [e["source"] for e in tracker._errors]
+
+    def test_shas_map_unversioned_file_to_shown_version(self, curriculum):
+        curriculum.old = [{"name": "CKA_Curriculum_v1.35.pdf", "sha": "blob-135"}]
+        assert tracker.get_curriculum_shas("CKA") == {
+            "1.37": ("blob-CKA-137", "CKA_Curriculum.pdf"),
+            "1.35": ("blob-135", "old-versions/CKA_Curriculum_v1.35.pdf")}
+
+    def test_shas_archived_version_wins_over_outdated_label(self, curriculum):
+        """New PDF published, README still on v1.37: don't pass it off as v1.37."""
+        curriculum.old = [{"name": "CKA_Curriculum_v1.37.pdf", "sha": "blob-137"}]
+        assert tracker.get_curriculum_shas("CKA") == {
+            "1.37": ("blob-137", "old-versions/CKA_Curriculum_v1.37.pdf")}
+
+    def test_generate_after_switch(self, curriculum):
+        """End to end: exact date, no ~, and the topic change is reported."""
+        for cert in tracker.CERTS:
+            curriculum.commit(f"old-versions/{cert}_Curriculum_v1.37.pdf", "2027-02-23", "new")
+        curriculum.readme("2027-02-23", "new", CKA="1.38", CKAD="1.38", CKS="1.38")
+        curriculum.root = [{"name": f"{c}_Curriculum.pdf", "sha": f"blob-{c}-138"}
+                           for c in tracker.CERTS]
+        curriculum.old = [{"name": f"{c}_Curriculum_v1.37.pdf", "sha": f"blob-{c}-137"}
+                          for c in tracker.CERTS]
+        for cert in tracker.CERTS:
+            tracker._diff_cache["pairs"][f"blob-{cert}-137:blob-{cert}-138"] = {
+                "status": "changed", "diff_lines": ["+\u2022 New topic"]}
+        with patch.object(tracker, "released_versions", return_value=SAMPLE_ENDOFLIFE_138), \
+             patch.object(tracker, "next_release_date", return_value=None), \
+             patch.object(tracker, "fetch_faq_versions",
+                          return_value=dict.fromkeys(tracker.CERTS, "1.38")):
+            output, code, data = tracker.generate(today=date(2027, 2, 26))
+        assert code == 0
+        assert output.count("| 1.38 | 2026-12-16  | 2027-02-23 ") == 3
+        assert "v1.37 → v1.38 topics changed: Added: New topic" in output
+        for cert in tracker.CERTS:
+            assert data[cert]["version"] == "1.38"
+            assert data[cert]["topics_changed"] is True
+            assert "faq_confirmed" not in data[cert]
+
+
+class TestNetworkFailureIsNotMissingData:
+    """A failed request must not be published as "this version has no switch"."""
+
+    def test_pattern_lookup_propagates_network_errors(self):
+        with patch.object(tracker, "fetch_json", side_effect=URLError("connection reset")), \
+             pytest.raises(URLError):
+            tracker.cert_switch_date("CKA", "1.37")
+
+    def test_readme_history_propagates_network_errors(self):
+        tracker._readme_history = None
+        with patch.object(tracker, "fetch_json", side_effect=URLError("connection reset")), \
+             pytest.raises(URLError):
+            tracker._curriculum_history("CKA")
+
+
+class TestReleaseScheduleMissing:
+    """No sig-release folder yet is normal in the first weeks after a GA."""
+
+    @pytest.mark.parametrize("error, warnings, errors", [
+        (HTTPError("u", 404, "Not Found", {}, None), ["sig-release-1.39"], []),
+        (HTTPError("u", 500, "Server Error", {}, None), [], ["sig-release-1.39"]),
+        (URLError("connection reset"), [], ["sig-release-1.39"]),
+    ])
+    def test_only_404_is_expected(self, error, warnings, errors):
+        with patch.object(tracker, "fetch_raw", side_effect=error):
+            assert tracker.next_release_date("1.39") is None
+        assert [w["source"] for w in tracker._warnings] == warnings
+        assert [e["source"] for e in tracker._errors] == errors
+
+
+class TestFaqSwitchesPersist:
+    """FAQ-derived dates survive the next switch (tracker.json faq_switches)."""
+
+    def _generate(self, faq, prev, today):
+        """Curriculum commits stop at v1.35; the FAQ is ahead."""
+        def switch(cert, minor):
+            dates = {"1.35": date(2026, 3, 3), "1.34": date(2025, 10, 28)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        with patch.object(tracker, "released_versions", return_value=SAMPLE_ENDOFLIFE_137), \
+             patch.object(tracker, "cert_switch_date", side_effect=switch), \
+             patch.object(tracker, "next_release_date", return_value=None), \
+             patch.object(tracker, "diff_curricula", return_value=([], {})), \
+             patch.object(tracker, "_load_prev_tracker", return_value=prev), \
+             patch.object(tracker, "fetch_faq_versions",
+                          return_value=dict.fromkeys(tracker.CERTS, faq)):
+            return tracker.generate(today=today)
+
+    def test_date_kept_after_next_faq_switch(self):
+        _, _, first = self._generate("1.36", {}, date(2026, 6, 30))
+        assert first["CKA"]["faq_switches"] == {"1.36": "2026-06-30"}
+
+        output, _, second = self._generate("1.37", first, date(2026, 10, 15))
+        assert second["CKA"]["faq_switches"] == {"1.36": "2026-06-30", "1.37": "2026-10-15"}
+        assert output.count("| 1.36 | 2026-04-22  | ~2026-06-30 ") == 3
+        assert "v1.36 switch date estimated via" in output
+        assert "first seen 2026-06-30" in output
+        assert "Overdue" not in output
+
+    def test_version_jumped_over_is_skipped_not_overdue(self):
+        output, _, data = self._generate("1.37", {}, date(2026, 10, 15))
+        assert output.count("| 1.36 | 2026-04-22  | skipped ") == 3
+        assert "Overdue" not in output
+        assert data["CKA"]["version"] == "1.37"
+
+    def test_invalid_saved_date_is_ignored(self):
+        prev = {"CKA": {"version": "1.35", "faq_switches": {"1.36": "soon"}}}
+        _, code, data = self._generate("1.35", prev, date(2026, 10, 15))
+        assert code == 0
+        assert "faq_switches" not in data["CKA"]
+        assert "faq-switches-CKA" in [w["source"] for w in tracker._warnings]
+
+
+class TestTopicChangesInTable:
+    """Which curriculum comparisons reach the table (diff_curricula for real)."""
+
+    def _generate(self, shas, pairs):
+        """v1.38 released, exams on v1.37, v1.36 skipped; oldest row is v1.32."""
+        def switch(cert, minor):
+            dates = {"1.37": date(2026, 10, 15), "1.35": date(2026, 3, 3),
+                     "1.33": date(2025, 7, 3), "1.32": date(2025, 2, 17)}
+            return _switch(dates[minor]) if minor in dates else None
+
+        info = {v: (sha, f"old-versions/v{v}.pdf") for v, sha in shas.items()}
+        for pair in pairs:
+            tracker._diff_cache["pairs"][pair] = {
+                "status": "changed", "diff_lines": ["+\u2022 New topic"]}
+        versions = SAMPLE_ENDOFLIFE_138 + SAMPLE_ENDOFLIFE[4:]  # v1.38 – v1.29
+        with patch.object(tracker, "released_versions", return_value=versions), \
+             patch.object(tracker, "cert_switch_date", side_effect=switch), \
+             patch.object(tracker, "next_release_date", return_value=None), \
+             patch.object(tracker, "get_curriculum_shas", return_value=info):
+            return tracker.generate(today=date(2026, 12, 24))
+
+    def test_change_across_skipped_version_is_reported(self):
+        output, _, data = self._generate(
+            {"1.32": "a", "1.33": "a", "1.34": "a", "1.35": "a", "1.37": "b"}, ["a:b"])
+        assert "v1.35 → v1.37 topics changed: Added: New topic" in output
+        assert data["CKA"]["topics_changed"] is True
+
+    def test_oldest_row_keeps_its_footnote(self):
+        """v1.31 is no longer shown, but v1.32 is still compared with it."""
+        output, _, data = self._generate(
+            {"1.31": "a", "1.32": "b", "1.33": "b", "1.35": "b", "1.37": "b"}, ["a:b"])
+        assert "| 1.31 |" not in output
+        assert "| 1.32 | 2024-12-11* | 2025-02-17 ¹|" in output
+        assert "¹ v1.31 → v1.32 topics changed: Added: New topic" in output
+        assert data["CKA"]["topics_changed"] is False
+
+    def test_changes_below_the_table_are_left_out(self):
+        output, _, _ = self._generate(
+            {"1.30": "a", "1.31": "b", "1.32": "b", "1.37": "b"}, ["a:b"])
+        assert "topics changed" not in output
+
+
+class TestNewReleaseCrossCheck:
+    """GitHub knows a release on GA day; endoflife.date can be days late."""
+
+    ENDOFLIFE = SAMPLE_ENDOFLIFE_137
+
+    def _released(self, tag_response):
+        self.urls = []
+
+        def fetch(url):
+            self.urls.append(url)
+            if url == tracker.ENDOFLIFE_URL:
+                return self.ENDOFLIFE
+            if isinstance(tag_response, Exception):
+                raise tag_response
+            return tag_response
+
+        with patch.object(tracker, "fetch_json", side_effect=fetch):
+            return tracker.released_versions()
+
+    def test_release_missing_at_endoflife_is_added(self):
+        versions = self._released({"tag_name": "v1.38.0", "published_at": "2026-12-16T16:26:03Z"})
+        assert versions[0] == {"cycle": "1.38", "releaseDate": "2026-12-16", "eol": "2028-02-15"}
+        assert versions[1:] == self.ENDOFLIFE
+        assert not tracker._errors
+
+    def test_one_request_for_the_next_tag_only(self):
+        """Not the release list: that is 280 KB, a 404 is 147 bytes."""
+        versions = self._released(HTTPError("u", 404, "Not Found", {}, None))
+        assert versions == self.ENDOFLIFE
+        assert self.urls == [tracker.ENDOFLIFE_URL,
+                             "https://api.github.com/repos/kubernetes/kubernetes"
+                             "/releases/tags/v1.38.0"]
+        assert not tracker._errors and not tracker._warnings
+
+    @pytest.mark.parametrize("response", [
+        URLError("connection reset"),
+        HTTPError("u", 403, "Forbidden", {}, None),
+        {"tag_name": "v1.38.0"},
+        {"tag_name": "v1.38.0", "published_at": None},
+    ])
+    def test_failed_check_keeps_endoflife_data(self, response):
+        assert self._released(response) == self.ENDOFLIFE
+        assert [e["source"] for e in tracker._errors] == ["github-k8s-release"]

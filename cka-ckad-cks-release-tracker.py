@@ -8,21 +8,26 @@ Intent 3: Machine-readable output for downstream automation.
 Intent 4: Low maintenance — detect failures, archive after 30 days.
 
 Data sources (with fallbacks — Tactic D):
-  - endoflife.date/api/kubernetes.json     → fallback: GitHub kubernetes/kubernetes releases API
-  - GitHub API (cncf/curriculum) by path   → fallback: list repo contents + regex match
+  - endoflife.date/api/kubernetes.json     → fallback: GitHub kubernetes/kubernetes releases API,
+                                             also asked for a release endoflife.date lacks
+  - GitHub API (cncf/curriculum):
+      up to v1.37, versioned file names    → fallback: list repo contents + regex match
+      from v1.38, "<EXAM>_Curriculum.pdf"  → version label in the root README
   - GitHub API (kubernetes/sig-release)    → fallback: bullet format, then estimation
 
 Cross-validation (Tactic E):
   - Linux Foundation FAQ page              → validates current cert versions in tracker.json
   - FAQ-confirmed switches (exam updated but no curriculum artifact published,
-    e.g. CKS v1.35) persist across runs via tracker.json and are shown as
-    ~-marked estimated dates with a footnote
+    e.g. CKS v1.35) persist across runs via tracker.json, also after a newer
+    version switches, and are shown as ~-marked estimated dates with a footnote
 
 Schema validation (Tactic C):
   - Validates API responses before use
   - Collects errors, reports to stderr
   - Exit codes: 0=ok, 1=degraded, 2=critical failure
   - Warnings (expected conditions like an FAQ override) do not degrade the exit code
+  - Dropped connections and server errors are retried; if curriculum history
+    still can't be fetched the run exits 2, so an incomplete table is never published
 
 Caching:
   - diff-cache.json stores PDF diff results keyed by immutable git blob/commit
@@ -51,9 +56,11 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -62,11 +69,20 @@ ENDOFLIFE_URL = "https://endoflife.date/api/kubernetes.json"
 CURRICULUM_REPO = "https://api.github.com/repos/cncf/curriculum"
 CURRICULUM_COMMITS = f"{CURRICULUM_REPO}/commits"
 CURRICULUM_CONTENTS = f"{CURRICULUM_REPO}/contents/"
+# Since 2026-12-10 the current curriculum is always "<EXAM>_Curriculum.pdf" and
+# the root README shows its version; the previous PDF moves to old-versions/
+CURRENT_CURRICULUM = "{cert}_Curriculum.pdf"
+ARCHIVED_CURRICULUM = "old-versions/{cert}_Curriculum_v{v}.pdf"
+CURRICULUM_README_COMMITS = (f"{CURRICULUM_COMMITS}?path=README.md"
+                             f"&since=2026-12-10T00:00:00Z&per_page=100")
+SWITCH_GRACE = timedelta(days=7)  # PDF commits this close to a switch belong to it
 K8S_RELEASES = "https://api.github.com/repos/kubernetes/kubernetes/releases?per_page=100"
+K8S_RELEASE_TAG = "https://api.github.com/repos/kubernetes/kubernetes/releases/tags/v{}.0"
 SIG_RELEASE_README = "https://api.github.com/repos/kubernetes/sig-release/contents/releases/release-{}/README.md"
 LF_FAQ_URL = "https://docs.linuxfoundation.org/tc-docs/certification/faq-cka-ckad-cks"
 LF_FAQ_ANCHOR = f"{LF_FAQ_URL}#what-application-version-is-running-in-the-exam-environment"
 UA = "cka-ckad-cks-release-tracker/1.0"
+RETRY_DELAYS = (1, 3)  # seconds before the second and third attempt
 
 CERTS = ("CKA", "CKAD", "CKS")
 HISTORICAL = 7  # released versions to show (supported + recent unsupported)
@@ -81,9 +97,8 @@ CERT_PAGES = {
 }
 
 # Past switches known only from the LF FAQ (CNCF never published a curriculum
-# PDF). While the FAQ is ahead of the commits, the estimated date persists via
-# tracker.json (faq_confirmed); once a newer version switches, that state ends
-# and the date is kept here, so the row stays fixed instead of showing "skipped".
+# PDF), with hand-checked evidence. FAQ dates recorded live need no entry: they
+# persist in tracker.json (faq_switches). An entry here replaces that date.
 # Value: (estimated date, footnote note giving the evidence for it).
 FAQ_SWITCHES = {
     "CKS": {"1.35": (date(2026, 5, 28),
@@ -122,7 +137,7 @@ CURATED_FOOTNOTES = {
 }
 
 
-# Filename patterns per cert (tried in order — Tactic D)
+# Versioned filename patterns per cert, up to v1.37 (tried in order — Tactic D)
 CERT_FILE_PATTERNS = {
     "CKA": ["CKA_Curriculum_v{v}.pdf"],
     "CKAD": [
@@ -200,6 +215,29 @@ def _get_github_token():
     return _token
 
 
+def _download(req):
+    """Read a URL's body, retrying dropped connections and server errors (5xx).
+
+    Timeouts are not retried: each attempt already waited 30 seconds. Every
+    network failure is raised as URLError (HTTPError included), also the ones
+    urllib passes through as is, such as RemoteDisconnected.
+    """
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except HTTPError as e:
+            if e.code < 500 or delay is None:
+                raise
+        except (OSError, HTTPException) as e:
+            timed_out = isinstance(getattr(e, "reason", e), TimeoutError)
+            if timed_out or delay is None:
+                if isinstance(e, URLError):
+                    raise
+                raise URLError(e) from e
+        time.sleep(delay)
+
+
 _url_locks = {}
 _url_locks_guard = threading.Lock()
 
@@ -229,10 +267,9 @@ def _fetch_json(url):
 
     req = Request(url, headers=headers)
     try:
-        with urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
-            _json_cache[url] = data
-            return data
+        data = json.loads(_download(req).decode())
+        _json_cache[url] = data
+        return data
     except HTTPError as e:
         if e.code == 404:
             _json_cache[url] = None
@@ -243,10 +280,9 @@ def _fetch_json(url):
             log_warning("github-auth", "GitHub rejected the token (401); retrying unauthenticated")
             req = Request(url, headers={"User-Agent": UA})
             try:
-                with urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode())
-                    _json_cache[url] = data
-                    return data
+                data = json.loads(_download(req).decode())
+                _json_cache[url] = data
+                return data
             except HTTPError:
                 pass  # unauthenticated attempt also failed — report the 401
         # Rate limit or auth fallback to gh CLI if token wasn't available
@@ -274,7 +310,7 @@ def released_versions():
     try:
         data = fetch_json(ENDOFLIFE_URL)
         validate_endoflife(data)
-        return data
+        return _with_new_release(data)
     except Exception as e:
         log_error("endoflife.date", e)
 
@@ -287,6 +323,32 @@ def released_versions():
     return None
 
 
+def _with_new_release(versions):
+    """Put a release that endoflife.date does not list yet in front.
+
+    New minors are added there by hand, sometimes days after the GA. Asking
+    GitHub for just the next tag costs one small request, normally a 404.
+    """
+    major, minor = versions[0]["cycle"].split(".")[:2]
+    following = f"{major}.{int(minor) + 1}"
+    try:
+        release = fetch_json(K8S_RELEASE_TAG.format(following))
+        return [_release_entry(following, release["published_at"])] + versions
+    except HTTPError as e:
+        if e.code != 404:
+            log_error("github-k8s-release", e)
+    except (URLError, KeyError, TypeError, ValueError) as e:
+        log_error("github-k8s-release", e)
+    return versions
+
+
+def _release_entry(minor, published_at):
+    """endoflife.date-style entry for a GitHub release, with an estimated EOL."""
+    released = date.fromisoformat(published_at[:10])
+    eol = released + timedelta(days=426)  # 14 months ≈ 426 days
+    return {"cycle": minor, "releaseDate": released.isoformat(), "eol": eol.isoformat()}
+
+
 def _released_versions_from_github():
     """Derive K8s version info from GitHub releases API (fallback)."""
     releases = fetch_json(K8S_RELEASES)
@@ -296,12 +358,7 @@ def _released_versions_from_github():
             continue
         m = re.match(r"v(\d+\.\d+)\.0$", r["tag_name"])
         if m:
-            minor = m.group(1)
-            rel_date = r["published_at"][:10]
-            # Estimate EOL: ~14 months after .0 release
-            rd = date.fromisoformat(rel_date)
-            eol = (rd + timedelta(days=426)).isoformat()  # 14 months ≈ 426 days
-            versions[minor] = {"cycle": minor, "releaseDate": rel_date, "eol": eol}
+            versions[m.group(1)] = _release_entry(m.group(1), r["published_at"])
     result = sorted(versions.values(),
                     key=lambda v: [int(x) for x in v["cycle"].split(".")], reverse=True)
     validate_endoflife(result)
@@ -390,14 +447,133 @@ def _switch_info(filename, commits):
     }
 
 
+def _parse_readme_versions(text):
+    """Exam versions shown in the curriculum repo's root README.
+
+    Parses lines like "* [... (CKA)](CKA_Curriculum.pdf) (v1.37)".
+    Returns {cert: version}, without the certs that show no version.
+    """
+    versions = {}
+    for cert in CERTS:
+        m = re.search(rf"\({cert}\)[^\n]*?\bv(\d+\.\d+)", text)
+        if m:
+            versions[cert] = m.group(1)
+    return versions
+
+
+_readme_history = None
+_readme_history_lock = threading.RLock()  # pre-fetch threads ask concurrently
+
+
+def _curriculum_history(cert):
+    """Versions the root README has shown for a cert: [(version, first date)].
+
+    Oldest first. The first entry is where the labels start, not a switch. A
+    version newer than the one shown now was reverted and is left out. Loaded
+    once per run; the versions at each README commit are cached by commit SHA.
+    """
+    global _readme_history
+    with _readme_history_lock:
+        if _readme_history is None:
+            _readme_history = _load_readme_history()
+    return _readme_history[cert]
+
+
+def _load_readme_history():
+    commits = fetch_json(CURRICULUM_README_COMMITS)
+    validate_commits(commits)
+    cached = _load_diff_cache()["readme_versions"]
+    first_seen = {cert: {} for cert in CERTS}
+    for day, sha in reversed(list(zip(*_parse_commit_dates(commits)))):
+        versions = cached.get(sha)
+        if versions is None:
+            versions = _parse_readme_versions(
+                fetch_raw(f"{CURRICULUM_CONTENTS}README.md?ref={sha}"))
+            # Incomplete: maybe a new README format, so parse it again next run
+            if len(versions) == len(CERTS):
+                _cache_readme_versions(sha, versions)
+        for cert, version in versions.items():
+            if cert in first_seen:
+                first_seen[cert].setdefault(version, day)
+
+    current = _parse_readme_versions(fetch_raw(f"{CURRICULUM_CONTENTS}README.md"))
+    history = {}
+    for cert in CERTS:
+        if cert not in current:
+            log_error(f"curriculum-readme-{cert}",
+                      "No exam version found in the curriculum root README")
+        history[cert] = sorted(
+            ((v, day) for v, day in first_seen[cert].items()
+             if cert not in current or _version_key(v) <= _version_key(current[cert])),
+            key=lambda entry: _version_key(entry[0]))
+    return history
+
+
+def _publication_date(cert, previous, labelled):
+    """Date a curriculum replaced the `previous` version's.
+
+    Publishing a version archives the previous PDF and updates the README
+    label. Normally both happen at once; if one was forgotten and followed
+    later, the first one counts. The PDF itself is no evidence: when the
+    curriculum is unchanged, replacing it leaves no commit.
+    """
+    path = ARCHIVED_CURRICULUM.format(cert=cert, v=previous)
+    commits = fetch_json(f"{CURRICULUM_COMMITS}?path={quote(path)}")
+    validate_commits(commits)
+    dates, _ = _parse_commit_dates(commits)
+    return min([labelled, *dates])
+
+
+def _cert_switch_from_readme(cert, minor, versioned=None):
+    """Switch info for a version published as <EXAM>_Curriculum.pdf.
+
+    versioned: info found under the versioned file name. It keeps its switch
+    date; only revisions made after the file was renamed are added.
+    Returns the same dict as cert_switch_date, or `versioned`.
+    """
+    history = _curriculum_history(cert)
+    index = [v for v, _ in history].index(minor) if minor in dict(history) else None
+    if index is None or (index == 0 and not versioned):
+        return versioned
+    start = history[index][1]
+    if index > 0:
+        start = _publication_date(cert, history[index - 1][0], start)
+    end = date.max
+    if index + 1 < len(history):
+        end = _publication_date(cert, minor, history[index + 1][1])
+
+    filename = CURRENT_CURRICULUM.format(cert=cert)
+    commits = fetch_json(f"{CURRICULUM_COMMITS}?path={quote(filename)}")
+    validate_commits(commits)
+    pdfs = list(zip(*_parse_commit_dates(commits)))
+    revisions = [(day, sha) for day, sha in pdfs
+                 if start + SWITCH_GRACE < day < end - SWITCH_GRACE]
+    initial = [(day, sha) for day, sha in pdfs if day <= start + SWITCH_GRACE][:1]
+    if versioned and not revisions:
+        return versioned
+    switch = versioned["switch_date"] if versioned else start
+    live = revisions + initial
+    return {
+        "switch_date": switch,
+        "last_updated": revisions[0][0] if revisions else switch,
+        "commit_count": len(revisions) + 1,
+        "filename": filename,
+        "first_sha": live[-1][1] if live else None,
+        "latest_sha": live[0][1] if live else None,
+        "commit_dates": [day for day, _ in live],
+        "commit_shas": [sha for _, sha in live],
+    }
+
+
 def cert_switch_date(cert, minor):
-    """Get cert switch info. Primary: commits by filename. Fallback: list contents + regex.
+    """Get cert switch info. Primary: commits by versioned filename (up to
+    v1.37) or root README label. Fallback: list contents + regex.
 
     Returns dict with switch_date, last_updated, commit_count, filename,
     first_sha, latest_sha, commit_dates, commit_shas — or None.
     """
-    # Primary: try known filename patterns
     result = _cert_switch_from_patterns(cert, minor)
+    result = _cert_switch_from_readme(cert, minor, result)
     if result:
         return result
 
@@ -413,6 +589,10 @@ def cert_switch_date(cert, minor):
 def _cert_switch_from_patterns(cert, minor):
     """Try known filename patterns to find the cert switch commit.
 
+    An unknown path returns an empty list, so a network error here is a real
+    failure. It propagates (exit 2): treating it as "no such file" would
+    publish a table with a missing switch.
+
     Returns dict with switch_date, last_updated, commit_count, filename,
     first_sha, latest_sha, commit_dates, commit_shas — or None.
     """
@@ -423,7 +603,7 @@ def _cert_switch_from_patterns(cert, minor):
             commits = fetch_json(url)
             if commits:
                 return _switch_info(filename, commits)
-        except (URLError, KeyError, IndexError, ValueError):
+        except (KeyError, IndexError, ValueError):
             continue
     return None
 
@@ -455,7 +635,11 @@ def next_release_date(minor):
     try:
         readme = fetch_raw(url)
     except (URLError, KeyError) as e:
-        log_error(f"sig-release-{minor}", e)
+        if isinstance(e, HTTPError) and e.code == 404:
+            # The folder appears 1–3 weeks after the previous GA
+            log_warning(f"sig-release-{minor}", "No release schedule published yet")
+        else:
+            log_error(f"sig-release-{minor}", e)
         return None
 
     # Primary: table row — "**v1.36.0 released** | ... | Wednesday 22nd April 2026"
@@ -502,8 +686,7 @@ def fetch_faq_versions():
     """
     try:
         req = Request(LF_FAQ_URL, headers={"User-Agent": UA})
-        with urlopen(req, timeout=30) as resp:
-            html = resp.read().decode()
+        html = _download(req).decode()
     except Exception:
         return None
 
@@ -568,6 +751,19 @@ def _faq_override(cert, commits_ver, faq_versions, prev_tracker, today):
                 f"FAQ says v{faq_ver} but commits show v{commits_ver}; "
                 f"using FAQ version with {today.isoformat()} as switch date")
     return faq_ver, today
+
+
+def _saved_faq_switches(cert, prev_tracker):
+    """FAQ-derived switch dates kept in tracker.json: {version: date}."""
+    prev_cert = prev_tracker.get(cert)
+    saved = prev_cert.get("faq_switches") if isinstance(prev_cert, dict) else None
+    dates = {}
+    for version, day in (saved.items() if isinstance(saved, dict) else ()):
+        try:
+            dates[version] = date.fromisoformat(str(day))
+        except ValueError:
+            log_warning(f"faq-switches-{cert}", f"Ignoring invalid date for v{version}: {day}")
+    return dates
 
 
 # --- Prediction ---
@@ -758,7 +954,7 @@ def format_table(cert, rows, avg_lag, day_name, today, markers=None,
 
 # --- Curriculum diff (Intent 2: Warn for changes in topics) ---
 
-CURRICULUM_RAW = "https://raw.githubusercontent.com/cncf/curriculum/main"
+CURRICULUM_RAW = "https://raw.githubusercontent.com/cncf/curriculum"
 CURRICULUM_GITHUB = "https://github.com/cncf/curriculum/blob/main"
 MAJOR_DIFF_THRESHOLD = 15  # changed lines — above this, link to PDFs instead
 SUPERSCRIPTS = "¹²³⁴⁵⁶⁷⁸⁹"
@@ -782,7 +978,8 @@ except ImportError:
 # goes stale and needs no invalidation. Only definitive results are cached;
 # transient failures (download errors, missing PyMuPDF) are retried next run.
 # root_removed lists curriculum files known to be gone from the repo root: the
-# fallback when the root listing fails (see _gone_from_root).
+# fallback when the root listing fails (see _gone_from_root). readme_versions
+# holds the exam versions shown in the curriculum README at each commit SHA.
 
 DIFF_CACHE_FILE = "diff-cache.json"
 
@@ -820,11 +1017,13 @@ def _load_diff_cache():
         pairs = data.get("pairs")
         revisions = data.get("revisions")
         removed = data.get("root_removed")
+        readme = data.get("readme_versions")
         _diff_cache = {
             "pairs": pairs if isinstance(pairs, dict) else {},
             "revisions": revisions if isinstance(revisions, dict) else {},
             "root_removed": ([n for n in removed if isinstance(n, str)]
                              if isinstance(removed, list) else []),
+            "readme_versions": readme if isinstance(readme, dict) else {},
         }
     return _diff_cache
 
@@ -843,6 +1042,13 @@ def _cache_revision(first_sha, latest_sha, detail):
     """Store a mid-version revision diff summary keyed by its commit SHA pair."""
     global _diff_cache_dirty
     _load_diff_cache()["revisions"][f"{first_sha}:{latest_sha}"] = detail
+    _diff_cache_dirty = True
+
+
+def _cache_readme_versions(sha, versions):
+    """Store the exam versions the curriculum README shows at a commit."""
+    global _diff_cache_dirty
+    _load_diff_cache()["readme_versions"][sha] = versions
     _diff_cache_dirty = True
 
 
@@ -898,15 +1104,21 @@ def report_pdf_needed():
 
 def get_curriculum_shas(cert):
     """Get blob SHAs and repo paths for all curriculum versions of a cert.
+
+    The unversioned file in the root is the version the README shows, unless
+    that version is already archived: then the README label is outdated.
     Returns {version: (sha, repo_path)}.
     """
     info = {}
+    current = None
     try:
         root = fetch_json(CURRICULUM_CONTENTS)
         for f in root:
             ver = _match_cert_version(cert, f.get("name", ""))
             if ver:
                 info[ver] = (f["sha"], f["name"])
+            elif f.get("name") == CURRENT_CURRICULUM.format(cert=cert):
+                current = (f["sha"], f["name"])
     except Exception as e:
         log_error(f"shas-root-{cert}", e)
     try:
@@ -917,6 +1129,9 @@ def get_curriculum_shas(cert):
                 info[ver] = (f["sha"], f"old-versions/{f['name']}")
     except Exception as e:
         log_error(f"shas-old-{cert}", e)
+    history = _curriculum_history(cert) if current else []
+    if history:
+        info.setdefault(history[-1][0], current)
     return info
 
 
@@ -929,41 +1144,20 @@ def _match_cert_version(cert, filename):
     return m.group(1) if m else None
 
 
-def download_pdf(cert, version):
-    """Download a curriculum PDF. Returns path to temp file or None."""
-    import tempfile
-    for pattern in CERT_FILE_PATTERNS.get(cert, []):
-        filename = pattern.format(v=version)
-        for prefix in ["", "old-versions/"]:
-            url = f"{CURRICULUM_RAW}/{prefix}{quote(filename)}"
-            try:
-                req = Request(url, headers={"User-Agent": UA})
-                with urlopen(req, timeout=30) as resp:
-                    if resp.status == 200:
-                        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-                        tmp.write(resp.read())
-                        tmp.close()
-                        return tmp.name
-            except Exception:
-                continue
-    return None
+def download_pdf(path, ref="main"):
+    """Download a curriculum PDF by repo path, at a branch or commit SHA.
 
-
-def download_pdf_at_sha(filename, sha):
-    """Download a curriculum PDF at a specific commit SHA. Returns path or None."""
+    Returns path to temp file or None.
+    """
     import tempfile
-    url = f"https://raw.githubusercontent.com/cncf/curriculum/{sha}/{quote(filename)}"
+    req = Request(f"{CURRICULUM_RAW}/{ref}/{quote(path)}", headers={"User-Agent": UA})
     try:
-        req = Request(url, headers={"User-Agent": UA})
-        with urlopen(req, timeout=30) as resp:
-            if resp.status == 200:
-                tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
-                tmp.write(resp.read())
-                tmp.close()
-                return tmp.name
+        content = _download(req)
     except Exception:
-        pass
-    return None
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(content)
+    return tmp.name
 
 
 def extract_pdf_text(path):
@@ -980,12 +1174,16 @@ def extract_pdf_text(path):
     return lines
 
 
-def diff_curricula(cert, versions):
-    """Compare consecutive versions of a cert's curriculum.
+def diff_curricula(cert, versions, since=None):
+    """Compare each version of a cert's curriculum with the previous one.
+
+    versions: oldest first. Versions without a PDF (skipped by the exam, or
+    never published) are passed over: v1.37 is compared with v1.35.
+    since: oldest version to report on; older ones only serve as "previous".
 
     Returns (results, file_info) where:
     - results: list of (old_ver, new_ver, status, diff_lines)
-      status: "identical", "changed", "changed-no-detail", "unavailable"
+      status: "identical", "changed", "changed-no-detail"
     - file_info: {version: (sha, repo_path)}
     """
     import difflib
@@ -994,18 +1192,15 @@ def diff_curricula(cert, versions):
     file_info = get_curriculum_shas(cert)
     results = []
 
-    for i in range(len(versions) - 1):
-        old_ver, new_ver = versions[i], versions[i + 1]
-        old_entry = file_info.get(old_ver)
-        new_entry = file_info.get(new_ver)
+    published = [v for v in versions if v in file_info]
+    for old_ver, new_ver in zip(published, published[1:]):
+        if since and _version_key(new_ver) < _version_key(since):
+            continue
+        old_entry, new_entry = file_info[old_ver], file_info[new_ver]
 
         # Method 6: fast binary comparison via blob SHA
-        if old_entry and new_entry and old_entry[0] == new_entry[0]:
+        if old_entry[0] == new_entry[0]:
             results.append((old_ver, new_ver, "identical", []))
-            continue
-
-        if not old_entry or not new_entry:
-            results.append((old_ver, new_ver, "unavailable", []))
             continue
 
         # SHAs differ — cached result from an earlier run?
@@ -1021,8 +1216,8 @@ def diff_curricula(cert, versions):
             results.append((old_ver, new_ver, "changed-no-detail", []))
             continue
 
-        old_path = download_pdf(cert, old_ver)
-        new_path = download_pdf(cert, new_ver)
+        old_path = download_pdf(old_entry[1])
+        new_path = download_pdf(new_entry[1])
 
         if not old_path or not new_path:
             results.append((old_ver, new_ver, "changed-no-detail", []))
@@ -1139,8 +1334,8 @@ def _diff_revision(info):
 
     import os
 
-    old_path = download_pdf_at_sha(info["filename"], info["first_sha"])
-    new_path = download_pdf_at_sha(info["filename"], info["latest_sha"])
+    old_path = download_pdf(info["filename"], info["first_sha"])
+    new_path = download_pdf(info["filename"], info["latest_sha"])
 
     if not old_path or not new_path:
         for p in (old_path, new_path):
@@ -1194,7 +1389,7 @@ def build_topic_footnotes(cert, diffs, file_info, row_order, start=0,
     # Map new_ver to its diff entry (only changed ones)
     change_map = {}
     for old_ver, new_ver, status, diff_lines in diffs:
-        if status not in ("identical", "unavailable"):
+        if status != "identical":
             change_map[new_ver] = (old_ver, new_ver, status, diff_lines)
 
     entries = []  # (row index, kind, version, footnote text without superscript)
@@ -1283,7 +1478,7 @@ def format_diff_output(cert, diffs):
         lines.append("")
         if status == "identical":
             lines.append("No topic changes (identical curriculum)")
-        elif status in ("unavailable", "changed-no-detail"):
+        elif status == "changed-no-detail":
             msg = diff_lines[0] if diff_lines else "PDF not available"
             lines.append(f"*{msg}*")
         elif status == "changed":
@@ -1325,9 +1520,10 @@ def generate(today=None):
     next_minor = f"1.{latest_minor + 1}"
     next_ga = next_release_date(next_minor)
 
-    # Versions for curriculum diff (oldest first)
-    diff_versions = [v["cycle"] for v in all_versions[:HISTORICAL]]
-    diff_versions.reverse()
+    # Versions for curriculum diff (oldest first): all of them, so the oldest
+    # row in the table can be compared with a version that is no longer shown
+    diff_versions = [v["cycle"] for v in reversed(all_versions)]
+    oldest_shown = all_versions[:HISTORICAL][-1]["cycle"]
 
     # Tactic E inputs: FAQ versions and the previous run's persisted state,
     # needed before the cert loop so FAQ-confirmed switches show in the tables
@@ -1367,9 +1563,11 @@ def generate(today=None):
         # across runs via tracker.json, so this is expected state, not an error)
         faq_confirmed = None
         estimated = {}  # version -> footnote note with the evidence
+        faq_switches = _saved_faq_switches(cert, prev_tracker)
         override = _faq_override(cert, current_version, faq_versions, prev_tracker, today)
         if override:
             current_version, faq_confirmed = override
+            faq_switches[current_version] = faq_confirmed
             overdue = False
             estimated[current_version] = f"first seen {faq_confirmed.isoformat()}"
             rows = [
@@ -1379,9 +1577,18 @@ def generate(today=None):
                  False if minor == current_version else sw_pred)
                 for minor, ga, switch, supported, ga_pred, sw_pred in rows
             ]
+            # The exam is past the versions below: no prediction for those
+            rows = [
+                (minor, ga, None, supported, ga_pred, False)
+                if sw_pred and _version_key(minor) < _version_key(current_version)
+                else (minor, ga, switch, supported, ga_pred, sw_pred)
+                for minor, ga, switch, supported, ga_pred, sw_pred in rows
+            ]
 
         # Past FAQ-only switches: fixed estimated date instead of "skipped"
-        known = FAQ_SWITCHES.get(cert, {})
+        known = {version: (day, f"first seen {day.isoformat()}")
+                 for version, day in faq_switches.items()}
+        known.update(FAQ_SWITCHES.get(cert, {}))
         patched = []
         for minor, ga, switch, supported, ga_pred, sw_pred in rows:
             if minor in known and switch is None:
@@ -1390,7 +1597,7 @@ def generate(today=None):
         rows = patched
 
         # Intent 2: topic changes
-        diffs, file_info = diff_curricula(cert, diff_versions)
+        diffs, file_info = diff_curricula(cert, diff_versions, since=oldest_shown)
         row_order = [r[0] for r in rows]
         markers, footnotes, footnote_num = build_topic_footnotes(
             cert, diffs, file_info, row_order, footnote_num, revision_info,
@@ -1400,7 +1607,7 @@ def generate(today=None):
         topics_changed = False
         if current_version:
             for old_ver, new_ver, status, _ in diffs:
-                if new_ver == current_version and status not in ("identical", "unavailable"):
+                if new_ver == current_version and status != "identical":
                     topics_changed = True
                     break
 
@@ -1420,6 +1627,9 @@ def generate(today=None):
         }
         if faq_confirmed:
             cert_entry["faq_confirmed"] = faq_confirmed.isoformat()
+        if faq_switches:
+            cert_entry["faq_switches"] = {
+                version: day.isoformat() for version, day in faq_switches.items()}
 
         for key, days in (("version_in_1w", 7), ("version_in_2w", 14), ("version_in_1m", 30)):
             horizon = today + timedelta(days=days)
@@ -1466,12 +1676,12 @@ def main():
             print("FATAL: Could not fetch K8s versions", file=sys.stderr)
             sys.exit(2)
 
-        versions = [v["cycle"] for v in all_versions[:HISTORICAL]]
-        versions.reverse()
+        versions = [v["cycle"] for v in reversed(all_versions)]
+        oldest_shown = all_versions[:HISTORICAL][-1]["cycle"]
 
         lines = []
         for cert in certs:
-            diffs, _ = diff_curricula(cert, versions)
+            diffs, _ = diff_curricula(cert, versions, since=oldest_shown)
             lines.extend(format_diff_output(cert, diffs))
 
         print("\n".join(lines), end="")

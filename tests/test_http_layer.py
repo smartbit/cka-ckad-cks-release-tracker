@@ -7,11 +7,12 @@ as fallback, and an unauthenticated retry when the token is rejected (401).
 
 import importlib.util
 from datetime import date
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 # Import the script as a module despite the hyphens in the filename
 _spec = importlib.util.spec_from_file_location(
@@ -45,7 +46,10 @@ def _reset_http_globals():
     tracker._json_cache.clear()
     tracker._token = None
     tracker._token_checked = False
-    yield
+    tracker._readme_history = None
+    with patch.object(tracker, "RETRY_DELAYS", (0, 0)):
+        yield
+    tracker._readme_history = None
     tracker._json_cache.clear()
     tracker._token = None
     tracker._token_checked = False
@@ -53,7 +57,8 @@ def _reset_http_globals():
 
 def _http_error(code, url="https://api.github.com/x"):
     return HTTPError(url, code, {401: "Unauthorized", 403: "Forbidden",
-                                 404: "Not Found"}[code], {}, None)
+                                 404: "Not Found",
+                                 502: "Bad Gateway"}[code], {}, None)
 
 
 # --- Token precedence (one lookup per run) ---
@@ -219,6 +224,8 @@ class TestPrefetchDedupe:
 
         def fake_urlopen(req, timeout=None):
             urls.append(req.full_url)
+            if "/contents/README.md" in req.full_url:
+                return _FakeResponse(b'{"content": ""}')
             return _FakeResponse(b"[]")
 
         versions = [
@@ -229,7 +236,62 @@ class TestPrefetchDedupe:
              patch.object(tracker, "_get_github_token", return_value=None):
             tracker.build_cert_data("CKA", versions, "1.37", None, date(2026, 9, 30))
 
-        # 3 commits URLs + 1 contents listing (the pattern-miss fallback),
-        # and the contents URL fetched once — not once per missing version
-        assert len(urls) == 4, f"unexpected fetches: {urls}"
+        # 3 commits URLs + 1 contents listing (the pattern-miss fallback) +
+        # README commits and README (version labels), each fetched once —
+        # not once per missing version
+        assert len(urls) == 6, f"unexpected fetches: {urls}"
         assert len(urls) == len(set(urls)), "duplicate network request for same URL"
+
+
+# --- Retries: one dropped connection must not fail the run ---
+
+class TestRetry:
+    URL = "https://api.github.com/x"
+
+    @pytest.fixture(autouse=True)
+    def _no_token(self):
+        with patch.object(tracker, "_get_github_token", return_value=None), \
+             patch("shutil.which", return_value=None):
+            yield
+
+    @pytest.mark.parametrize("error", [
+        RemoteDisconnected("Remote end closed connection without response"),
+        ConnectionResetError("reset by peer"),
+        IncompleteRead(b""),
+        URLError(ConnectionRefusedError("refused")),
+        _http_error(502),
+    ])
+    def test_transient_failure_is_retried(self, error):
+        with patch.object(tracker, "urlopen",
+                          side_effect=[error, error, _FakeResponse(b"[1]")]) as dl:
+            assert tracker.fetch_json(self.URL) == [1]
+        assert dl.call_count == 3
+
+    def test_persistent_drop_becomes_urlerror(self):
+        """Callers handle URLError; RemoteDisconnected is not a subclass."""
+        with patch.object(tracker, "urlopen",
+                          side_effect=RemoteDisconnected("closed")) as dl, \
+             pytest.raises(URLError):
+            tracker.fetch_json(self.URL)
+        assert dl.call_count == 3
+
+    @pytest.mark.parametrize("error", [
+        TimeoutError("read timed out"),
+        URLError(TimeoutError("connect timed out")),
+        _http_error(404),
+        _http_error(403),
+    ])
+    def test_not_retried(self, error):
+        """Timeouts already waited 30 seconds; 4xx answers don't change."""
+        with patch.object(tracker, "urlopen", side_effect=error) as dl, \
+             pytest.raises(URLError):
+            tracker.fetch_json(self.URL)
+        assert dl.call_count == 1
+
+    def test_waits_between_attempts(self):
+        with patch.object(tracker, "RETRY_DELAYS", (1, 3)), \
+             patch.object(tracker.time, "sleep") as sleep, \
+             patch.object(tracker, "urlopen", side_effect=ConnectionResetError()), \
+             pytest.raises(URLError):
+            tracker.fetch_json(self.URL)
+        assert [call.args[0] for call in sleep.call_args_list] == [1, 3]

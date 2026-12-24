@@ -135,11 +135,14 @@ jobs:
           }
 
       - name: Close issue on success
-        if: steps.run.outputs.rc == '0'
+        # A degraded run (rc 1) published a usable README, so it ends the
+        # failure too. "Handle failure" makes the repo private once an issue
+        # is 30 days old: an open issue must mean no good run since it opened.
+        if: steps.run.outputs.rc == '0' || steps.run.outputs.rc == '1'
         run: |
           issue=$(gh issue list --label tracker-failure --state open --json number --jq '.[0].number // empty')
           if [ -n "$issue" ]; then
-            gh issue close "$issue" --comment "Auto-resolved: tracker ran successfully on $(date -I)"
+            gh issue close "$issue" --comment "Auto-resolved: tracker published a README on $(date -I)"
           fi
         env:
           GH_TOKEN: ${{ github.token }}
@@ -191,7 +194,7 @@ jobs:
             gh issue comment "$issue_num" \
               --body "Still failing as of $(date -I). [Run]($run_url)"
 
-            # Make repo private if failure persists 30+ days
+            # Make repo private after 30+ days without a single good run
             created_epoch=$(date -d "$created" +%s)
             now_epoch=$(date +%s)
             days=$(( (now_epoch - created_epoch) / 86400 ))
