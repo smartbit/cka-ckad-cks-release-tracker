@@ -355,5 +355,22 @@
     "CKS_Curriculum v1.33.pdf",
     "CKS_Curriculum v1.34.pdf",
     "CKS_Curriculum v1.37.pdf"
-  ]
+  ],
+  "readme_versions": {
+    "6cf0b8ff16b7f6f5f79753bf213694d4d34da1ac": {
+      "CKA": "1.37",
+      "CKAD": "1.37",
+      "CKS": "1.37"
+    },
+    "3a67a65d9d5e2b902aede3b9c395cff61f51e865": {
+      "CKA": "1.37",
+      "CKAD": "1.37",
+      "CKS": "1.37"
+    },
+    "b8e83169f1541dc55afcc4ae1a31a4ee46e9c190": {
+      "CKA": "1.37",
+      "CKAD": "1.37",
+      "CKS": "1.37"
+    }
+  }
 }
